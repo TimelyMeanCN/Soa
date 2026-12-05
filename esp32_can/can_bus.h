@@ -120,6 +120,13 @@ esp_err_t can_init(const can_bus_config_t *cfg);
  */
 esp_err_t can_send(const can_frame_t *frame);
 
+/** Called from the TX completion ISR. Return true if a higher priority task was woken. */
+typedef bool (*can_tx_done_handler_t)(void *context, uint32_t token, bool success);
+
+/** Queue one frame and invoke done when TWAI completes it. Context must remain valid until completion. */
+esp_err_t can_send_with_callback(const can_frame_t *frame, can_tx_done_handler_t done,
+                                 void *context, uint32_t token);
+
 /** @brief 驱动是否已建立且当前处于启用状态 */
 bool can_is_started(void);
 

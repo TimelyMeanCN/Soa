@@ -12,11 +12,13 @@
 #include "soa_oncan.h"
 #include "canard.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
 #include "can_bus.h"
 
 #include <esp_log.h>
+#include <esp_timer.h>
 
 #define TAG "SoaCan"
 
@@ -41,6 +43,9 @@
 #define SOA_CAN_TID_TIMEOUT_USEC_ \
     ((CanardMicrosecond)(CONFIG_SOA_CAN_TRANSFER_ID_TIMEOUT_MS) * 1000ULL)
 
+/* SOA reserves nodes 64–127 for diagnostic traffic (soa_types.h). */
+#define SOA_DIAGNOSTIC_NODE_ID_MIN  64U
+
 /* ---- Per-instance constants ---- */
 #define SOC_CYCLE_5MS               0x01U
 #define TX_CONFIRM_EVENT            0x02U
@@ -49,6 +54,7 @@
 #define MAX_MSG_SERVICES_PER_INST   20U
 #define MAX_SUBSCRIPTIONS_PER_INST  16U
 #define CAN_TASK_STACK_SIZE         4096U   /* bytes (ESP-IDF counts stack in bytes) */
+#define TX_STREAM_CACHE_SIZE        64U
 
 typedef struct
 {
@@ -57,7 +63,33 @@ typedef struct
     uint16_t            port_id;
     Soa_MessageType     type;
     message_service_callback callback;
+    soa_can_receive_callback callback_with_source;
 } can_message_service_t;
+
+typedef struct
+{
+    soa_can_sent_callback callback;
+    uint64_t deadline;
+    uint32_t token;
+    uint16_t service_id;
+    uint8_t destination;
+    bool broadcast;
+} SoaTxTracking;
+
+typedef struct
+{
+    int64_t sent_at;
+    uint32_t token;
+} SoaTxCompletion;
+
+typedef struct
+{
+    uint64_t last_used;
+    uint16_t service_id;
+    uint8_t source;
+    uint8_t destination;
+    uint8_t next_id;
+} SoaTxStream;
 
 typedef struct
 {
@@ -70,6 +102,8 @@ typedef struct
     uint8_t                     msg_transfer_id;
     uint8_t                     req_transfer_id;
     uint8_t                     rsp_transfer_id;
+    SoaTxTracking               tracking;
+    SoaTxCompletion             completion;
 
     uint8_t                     sub_index;
     struct CanardRxSubscription  subs[MAX_SUBSCRIPTIONS_PER_INST];
@@ -77,15 +111,18 @@ typedef struct
 } Soa_CanInstance;
 
 static Soa_CanInstance can_inst[SOA_CAN_MAX_INSTANCES];
+static SoaTxStream tx_streams[TX_STREAM_CACHE_SIZE];
 
 /* ---- CAN RX ring buffer (task context: can_bus RX task -> ring -> process) ---- */
-#define CAN_RX_RING_SIZE    10U
+/* A 256-byte diagnostic transfer with CRC can arrive in 37 Classic CAN frames. */
+#define CAN_RX_RING_SIZE    64U
 
 typedef struct
 {
     uint32_t ext_id;
     uint8_t  dlc;
     uint8_t  data[8];
+    uint64_t received_at;
 } CanRxFrame;
 
 static struct
@@ -102,8 +139,10 @@ static StaticTask_t  soa_can_task_tcb;
 static TimerHandle_t soa_can_timer_handle;
 static StaticTimer_t soa_can_timer_buf;
 
-/* Spinlock protecting the shared canard TX queue (ESP-IDF requires a mutex). */
-static portMUX_TYPE  soa_can_tx_lock = portMUX_INITIALIZER_UNLOCKED;
+/* The SOA mutex covers node lifetimes and libcanard. Only the completion mailbox is shared with the ISR. */
+static SemaphoreHandle_t soa_can_lock;
+static StaticSemaphore_t soa_can_lock_buffer;
+static portMUX_TYPE soa_can_completion_lock = portMUX_INITIALIZER_UNLOCKED;
 
 /* ---- node_id -> instance lookup ---- */
 
@@ -123,8 +162,7 @@ static Soa_CanInstance* find_instance_by_node_id(uint8_t node_id)
 
 static uint64_t get_system_tick_usec(void)
 {
-    TickType_t tick = xTaskGetTickCount();
-    return ((uint64_t)tick * 1000000ULL) / configTICK_RATE_HZ;
+    return (uint64_t)esp_timer_get_time();
 }
 
 static void* memory_allocate(void* const user_reference, const size_t size)
@@ -144,20 +182,18 @@ static void memory_deallocate(void* const user_reference,
 
 /* ---- Per-instance internal functions ---- */
 
-static message_service_callback find_callback(Soa_CanInstance* ci,
-                                              uint8_t node_id,
-                                              uint16_t port_id,
-                                              Soa_MessageType type)
+static const can_message_service_t* find_subscription(const Soa_CanInstance* ci, uint8_t node_id,
+                                                       uint16_t port_id, Soa_MessageType type)
 {
     for (size_t i = 0; i < MAX_MSG_SERVICES_PER_INST; i++)
     {
-        if ((ci->services[i].callback != NULL) &&
+        if ((ci->services[i].callback != NULL || ci->services[i].callback_with_source != NULL) &&
             (ci->services[i].src_node == node_id ||
              ci->services[i].src_node == SOA_NODE_ANY) &&
             (ci->services[i].port_id == port_id) &&
             (ci->services[i].type == type))
         {
-            return ci->services[i].callback;
+            return &ci->services[i];
         }
     }
     return NULL;
@@ -172,29 +208,76 @@ static inline uint8_t ring_next(uint8_t idx)
 
 static void ring_push(uint32_t ext_id, uint8_t dlc, const uint8_t* data)
 {
-    uint8_t next = ring_next(can_rx_ring.head);
-    if (next != can_rx_ring.tail)
+    const uint8_t head = __atomic_load_n(&can_rx_ring.head, __ATOMIC_RELAXED);
+    const uint8_t next = ring_next(head);
+    if (next != __atomic_load_n(&can_rx_ring.tail, __ATOMIC_ACQUIRE))
     {
-        CanRxFrame* f = &can_rx_ring.frames[can_rx_ring.head];
+        CanRxFrame* f = &can_rx_ring.frames[head];
         f->ext_id = ext_id;
         f->dlc    = dlc;
+        f->received_at = get_system_tick_usec();
         for (uint8_t i = 0; i < dlc && i < 8U; i++)
         {
             f->data[i] = data[i];
         }
-        can_rx_ring.head = next;
+        __atomic_store_n(&can_rx_ring.head, next, __ATOMIC_RELEASE);
     }
 }
 
-/* ---- RX processing: one frame -> all active instances ---- */
+/* ---- TX completion handoff: TWAI ISR -> SOA task ---- */
 
-/* CAN ID 字段位置, 与 canard.c 保持一致 (仅用于下面的诊断日志) */
+static bool on_tracked_tx_done(void* context, uint32_t token, bool success)
+{
+    Soa_CanInstance* ci = context;
+    const int64_t completed_at = success ? esp_timer_get_time() : -1;
+    portENTER_CRITICAL_ISR(&soa_can_completion_lock);
+    const bool current = ci->completion.token == token;
+    if (current)
+        ci->completion.sent_at = completed_at;
+    portEXIT_CRITICAL_ISR(&soa_can_completion_lock);
+
+    BaseType_t woken = pdFALSE;
+    if (current)
+        xTaskNotifyFromISR(soa_can_task_handle, TX_CONFIRM_EVENT, eSetBits, &woken);
+    return woken == pdTRUE;
+}
+
+static void start_tx_tracking(Soa_CanInstance* ci, SoaTxTracking tracking)
+{
+    ci->tracking = tracking;
+    portENTER_CRITICAL(&soa_can_completion_lock);
+    ci->completion = (SoaTxCompletion){.token = tracking.token};
+    portEXIT_CRITICAL(&soa_can_completion_lock);
+}
+
+/* Runs under soa_can_lock. A canceled node can be reused while its old frame is still in the driver. */
+static void dispatch_tx_completion(Soa_CanInstance* ci)
+{
+    const SoaTxTracking tracking = ci->tracking;
+    if (tracking.callback == NULL) return;
+    const bool expired = get_system_tick_usec() >= tracking.deadline;
+
+    portENTER_CRITICAL(&soa_can_completion_lock);
+    const int64_t sent_at = ci->completion.sent_at;
+    if (sent_at != 0 || expired)
+        ci->completion = (SoaTxCompletion){0};
+    portEXIT_CRITICAL(&soa_can_completion_lock);
+    if (sent_at == 0 && !expired) return;
+
+    ci->tracking = (SoaTxTracking){0};
+    tracking.callback(tracking.token, sent_at > 0 && (uint64_t)sent_at <= tracking.deadline ? sent_at : -1);
+}
+
+/* ---- RX processing: one frame -> all active instances ---- */
 #define CAN_ID_FLAG_SERVICE    (UINT32_C(1) << 25U)
 #define CAN_ID_FLAG_REQUEST    (UINT32_C(1) << 24U)
 #define CAN_ID_OFF_DST_NODE    7U
 #define CAN_ID_OFF_SERVICE_ID  14U
 #define CAN_ID_NODE_ID_MAX     0x7FU
 #define CAN_ID_SERVICE_ID_MAX  0x1FFU
+#define CAN_ID_OFF_OBJECT_ID   8U
+#define CAN_ID_OBJECT_ID_MAX   0x1FFFU
+#define CAN_TAIL_END           0x40U
 #define CAN_TAIL_TID_MAX       0x1FU
 
 static void process_rx_frame(const CanRxFrame* f)
@@ -204,64 +287,61 @@ static void process_rx_frame(const CanRxFrame* f)
     frame.payload.size    = f->dlc;
     frame.payload.data    = (const void*)f->data;
 
-    const uint64_t now = get_system_tick_usec();
+    const uint8_t tail = f->dlc > 0U ? f->data[f->dlc - 1U] : 0U;
+    const uint8_t source = (uint8_t)(f->ext_id & CAN_ID_NODE_ID_MAX);
+    const uint16_t port = (uint16_t)((f->ext_id >> CAN_ID_OFF_SERVICE_ID) & CAN_ID_SERVICE_ID_MAX);
+    const bool is_request = (f->ext_id & CAN_ID_FLAG_REQUEST) != 0;
 
     for (uint8_t i = 0; i < SOA_CAN_MAX_INSTANCES; i++)
     {
         Soa_CanInstance* ci = &can_inst[i];
         if (!ci->active) continue;
 
-        /*
-         * 诊断打点: 凡是"发给本节点的服务帧"都记一行。本节点在自己的服务里只当
-         * 客户端, 所以这基本就等于"我们发出的请求的应答"。
-         *
-         * 为什么必须打: canard 遇到不匹配的帧 (transfer-ID 不是期望的下一个、toggle
-         * 不对、没有对应订阅) 时是**静默丢弃**的 —— 既不回调也不报错。少了这行日志
-         * 就分不清"对端没回"和"回了但传输层没收下", 而这两种情况现场表现完全一样
-         * (固件报超时, 但 CAN 卡上能看到应答帧)。2026-09-26 就在这里迷过路。
-         *
-         * 流量: 每个事务 1 帧, 可以忽略。
-         */
         const bool     is_service_frame  = (f->ext_id & CAN_ID_FLAG_SERVICE) != 0;
         const bool     addressed_to_self = is_service_frame &&
                                            (((f->ext_id >> CAN_ID_OFF_DST_NODE) & CAN_ID_NODE_ID_MAX) ==
                                             ci->canard.node_id);
+        if (ci->tracking.callback != NULL && ((!is_service_frame && ci->tracking.broadcast) ||
+            (addressed_to_self && !is_request && !ci->tracking.broadcast &&
+             ci->tracking.destination == source && ci->tracking.service_id == port)))
+        {
+            /* An immediate response can be queued while TX_CONFIRM_EVENT is pending. */
+            dispatch_tx_completion(ci);
+        }
 
         struct CanardRxSubscription* subscription;
         struct CanardRxTransfer rx_transfer;
-        const int8_t result = canardRxAccept(&ci->canard, now,
+        const int8_t result = canardRxAccept(&ci->canard, f->received_at,
                                              &frame, 0,
                                              &rx_transfer, &subscription);
 
-        message_service_callback rx_cb = NULL;
+        const can_message_service_t* delivery = NULL;
         if (result == 1)
         {
-            rx_cb = find_callback(
+            delivery = find_subscription(
                 ci,
                 rx_transfer.metadata.remote_node_id,
                 rx_transfer.metadata.port_id,
                 (Soa_MessageType)rx_transfer.metadata.transfer_kind);
-            if (rx_cb)
-            {
-                rx_cb((const uint8_t*)rx_transfer.payload.data,
-                      rx_transfer.payload.size);
-            }
+            if (delivery != NULL && delivery->callback_with_source != NULL)
+                delivery->callback_with_source(rx_transfer.metadata.remote_node_id, rx_transfer.payload.data,
+                                               rx_transfer.payload.size, f->received_at);
+            else if (delivery != NULL)
+                delivery->callback(rx_transfer.payload.data, rx_transfer.payload.size);
             ci->canard.memory.deallocate(NULL, 0,
                 rx_transfer.payload.data);
         }
 
-        if (addressed_to_self)
+        /* Intermediate frames normally return zero while libcanard is assembling the transfer. */
+        if (addressed_to_self && (tail & CAN_TAIL_END))
         {
-            const uint8_t  tail        = (f->dlc > 0U) ? f->data[f->dlc - 1U] : 0U;
-            const uint16_t service_id  = (uint16_t)((f->ext_id >> CAN_ID_OFF_SERVICE_ID) & CAN_ID_SERVICE_ID_MAX);
-            const uint8_t  src_node    = (uint8_t)(f->ext_id & CAN_ID_NODE_ID_MAX);
             const uint8_t  transfer_id = (uint8_t)(tail & CAN_TAIL_TID_MAX);
-            const char*    kind        = (f->ext_id & CAN_ID_FLAG_REQUEST) ? "req" : "resp";
+            const char*    kind        = is_request ? "req" : "resp";
 
-            if ((result == 1) && (rx_cb != NULL))
+            if ((result == 1) && (delivery != NULL))
             {
                 ESP_LOGI(TAG, "RX svc=%u %s src=%u ext_id=0x%08X tid=%u → 已交付应用",
-                         (unsigned)service_id, kind, (unsigned)src_node,
+                         (unsigned)port, kind, (unsigned)source,
                          (unsigned)f->ext_id, (unsigned)transfer_id);
             }
             else
@@ -269,9 +349,9 @@ static void process_rx_frame(const CanRxFrame* f)
                 ESP_LOGW(TAG,
                          "RX svc=%u %s src=%u ext_id=0x%08X tid=%u → **没被收货** "
                          "(canard=%d, 回调=%s)",
-                         (unsigned)service_id, kind, (unsigned)src_node,
+                         (unsigned)port, kind, (unsigned)source,
                          (unsigned)f->ext_id, (unsigned)transfer_id, (int)result,
-                         (rx_cb != NULL) ? "有" : "无");
+                         (delivery != NULL) ? "有" : "无");
             }
         }
     }
@@ -282,6 +362,11 @@ static void inst_tx_flush(Soa_CanInstance* ci)
     for (struct CanardTxQueueItem* ti = NULL;
          (ti = canardTxPeek(&ci->tx_queue)) != NULL;)
     {
+        if (ti->tx_deadline_usec && ti->tx_deadline_usec <= get_system_tick_usec())
+        {
+            canardTxFree(&ci->tx_queue, &ci->canard, canardTxPop(&ci->tx_queue, ti));
+            continue;
+        }
         /* Cyphal/CAN 全部用 29 位扩展帧。can_send() 会把数据拷进它自己的
            持久发送槽位, 所以这里返回后可以放心让 canardTxFree() 释放报文缓冲。 */
         can_frame_t frame = {0};
@@ -296,7 +381,20 @@ static void inst_tx_flush(Soa_CanInstance* ci)
         {
             frame.data[i] = ((const uint8_t*)ti->frame.payload.data)[i];
         }
-        if (can_send(&frame) != 0)
+        const SoaTxTracking* tracking = &ci->tracking;
+        const bool tracked_address = tracking->broadcast
+            ? (frame.id & CAN_ID_FLAG_SERVICE) == 0 &&
+              ((frame.id >> CAN_ID_OFF_OBJECT_ID) & CAN_ID_OBJECT_ID_MAX) == tracking->service_id
+            : (frame.id & (CAN_ID_FLAG_SERVICE | CAN_ID_FLAG_REQUEST)) ==
+                (CAN_ID_FLAG_SERVICE | CAN_ID_FLAG_REQUEST) &&
+              ((frame.id >> CAN_ID_OFF_SERVICE_ID) & CAN_ID_SERVICE_ID_MAX) == tracking->service_id &&
+              ((frame.id >> CAN_ID_OFF_DST_NODE) & CAN_ID_NODE_ID_MAX) == tracking->destination;
+        const bool final_tracked_frame = tracking->callback != NULL && tracked_address &&
+            ti->next_in_transfer == NULL && ti->tx_deadline_usec == tracking->deadline;
+        const esp_err_t err = final_tracked_frame
+            ? can_send_with_callback(&frame, on_tracked_tx_done, ci, tracking->token)
+            : can_send(&frame);
+        if (err != ESP_OK)
         {
             break;  /* 发送槽位/队列暂时用满, 5 ms 后由周期定时器再试 */
         }
@@ -305,14 +403,20 @@ static void inst_tx_flush(Soa_CanInstance* ci)
     }
 }
 
-static void flush_all_tx(void)
+static void flush_all_tx(bool tx_completed)
 {
     for (uint8_t i = 0; i < SOA_CAN_MAX_INSTANCES; i++)
     {
-        if (can_inst[i].active)
+        xSemaphoreTakeRecursive(soa_can_lock, portMAX_DELAY);
+        Soa_CanInstance* ci = &can_inst[i];
+        if (ci->active)
         {
-            inst_tx_flush(&can_inst[i]);
+            if (tx_completed || (ci->tracking.callback != NULL &&
+                                 get_system_tick_usec() >= ci->tracking.deadline))
+                dispatch_tx_completion(ci);
+            inst_tx_flush(ci);
         }
+        xSemaphoreGiveRecursive(soa_can_lock);
     }
 }
 
@@ -345,17 +449,21 @@ static void soa_can_task_function(void* p)
 
         if ((events & SOC_CYCLE_5MS) || (events & TX_CONFIRM_EVENT))
         {
-            flush_all_tx();
+            flush_all_tx((events & TX_CONFIRM_EVENT) != 0);
         }
 
         if (events & RX_NOTIFICATION)
         {
-            while (can_rx_ring.tail != can_rx_ring.head)
+            uint8_t tail = __atomic_load_n(&can_rx_ring.tail, __ATOMIC_RELAXED);
+            while (tail != __atomic_load_n(&can_rx_ring.head, __ATOMIC_ACQUIRE))
             {
-                process_rx_frame(&can_rx_ring.frames[can_rx_ring.tail]);
-                can_rx_ring.tail = ring_next(can_rx_ring.tail);
+                xSemaphoreTakeRecursive(soa_can_lock, portMAX_DELAY);
+                process_rx_frame(&can_rx_ring.frames[tail]);
+                xSemaphoreGiveRecursive(soa_can_lock);
+                tail = ring_next(tail);
+                __atomic_store_n(&can_rx_ring.tail, tail, __ATOMIC_RELEASE);
             }
-            flush_all_tx();
+            flush_all_tx(false);
         }
     }
 }
@@ -373,6 +481,7 @@ static void soa_can_cyclic_timer_cb(TimerHandle_t xTimer)
 
 void soa_can_init(void)
 {
+    soa_can_lock = xSemaphoreCreateRecursiveMutexStatic(&soa_can_lock_buffer);
     struct CanardMemoryResource memory = {
         .user_reference = NULL,
         .allocate       = memory_allocate,
@@ -390,6 +499,8 @@ void soa_can_init(void)
         ci->msg_transfer_id = 0;
         ci->req_transfer_id = 0;
         ci->rsp_transfer_id = 0;
+        ci->tracking        = (SoaTxTracking){0};
+        ci->completion      = (SoaTxCompletion){0};
 
         ci->canard   = canardInit(memory);
         ci->canard.node_id = CANARD_NODE_ID_UNSET;
@@ -397,7 +508,7 @@ void soa_can_init(void)
 
         for (size_t s = 0; s < MAX_MSG_SERVICES_PER_INST; s++)
         {
-            ci->services[s].callback = NULL;
+            ci->services[s] = (can_message_service_t){0};
         }
     }
 
@@ -416,72 +527,161 @@ void soa_can_init(void)
 
 int8_t soa_can_create(uint8_t node_id)
 {
+    if (soa_can_lock == NULL || node_id > SOA_NODE_ID_MAX) return SOA_NOT_OK;
+    xSemaphoreTakeRecursive(soa_can_lock, portMAX_DELAY);
+    if (find_instance_by_node_id(node_id) != NULL)
+    {
+        xSemaphoreGiveRecursive(soa_can_lock);
+        return SOA_NOT_OK;
+    }
     for (uint8_t i = 0; i < SOA_CAN_MAX_INSTANCES; i++)
     {
         if (!can_inst[i].active)
         {
             can_inst[i].canard.node_id = node_id;
             can_inst[i].active = 1;
+            xSemaphoreGiveRecursive(soa_can_lock);
             return SOA_OK;
         }
     }
+    xSemaphoreGiveRecursive(soa_can_lock);
     return SOA_NOT_OK;
 }
 
-int8_t soa_can_publish(uint8_t src_node, uint16_t object_id,
-                       uint8_t* serialed_data, size_t data_len,
-                       uint64_t tx_deadline_usec)
+int8_t soa_can_remove(uint8_t node_id)
 {
-    Soa_CanInstance* ci = find_instance_by_node_id(src_node);
-    if (ci == NULL) return SOA_NOT_OK;
+    if (soa_can_lock == NULL) return SOA_NOT_OK;
+    xSemaphoreTakeRecursive(soa_can_lock, portMAX_DELAY);
+    Soa_CanInstance* ci = find_instance_by_node_id(node_id);
+    if (ci == NULL)
+    {
+        xSemaphoreGiveRecursive(soa_can_lock);
+        return SOA_NOT_OK;
+    }
 
+    portENTER_CRITICAL(&soa_can_completion_lock);
+    ci->completion = (SoaTxCompletion){0};
+    portEXIT_CRITICAL(&soa_can_completion_lock);
+    ci->tracking = (SoaTxTracking){0};
+
+    for (size_t i = 0; i < MAX_MSG_SERVICES_PER_INST; ++i)
+    {
+        can_message_service_t* service = &ci->services[i];
+        if (service->callback != NULL || service->callback_with_source != NULL)
+        {
+            canardRxUnsubscribe(&ci->canard, (enum CanardTransferKind)service->type, service->port_id);
+            *service = (can_message_service_t){0};
+        }
+    }
+    struct CanardTxQueueItem* item;
+    while ((item = canardTxPeek(&ci->tx_queue)) != NULL)
+        canardTxFree(&ci->tx_queue, &ci->canard, canardTxPop(&ci->tx_queue, item));
+    ci->sub_index = 0;
+    ci->canard.node_id = CANARD_NODE_ID_UNSET;
+    ci->msg_transfer_id = ci->req_transfer_id = ci->rsp_transfer_id = 0;
+    ci->msg_expire = ci->req_expire = ci->rsp_expire = 0;
+    ci->active = 0;
+    xSemaphoreGiveRecursive(soa_can_lock);
+    return SOA_OK;
+}
+
+static SoaTxStream* find_tx_stream(uint8_t source, uint8_t destination, uint16_t port_id);
+
+static int8_t publish(uint8_t src_node, uint16_t object_id, const uint8_t* data, size_t length,
+                      uint64_t deadline, soa_can_sent_callback callback, uint32_t token)
+{
+    if (soa_can_lock == NULL) return SOA_NOT_OK;
+    xSemaphoreTakeRecursive(soa_can_lock, portMAX_DELAY);
+    Soa_CanInstance* ci = find_instance_by_node_id(src_node);
+    if (ci == NULL || (callback != NULL && ci->tracking.callback != NULL))
+    {
+        xSemaphoreGiveRecursive(soa_can_lock);
+        return SOA_NOT_OK;
+    }
+
+    SoaTxStream* stream = callback != NULL ? find_tx_stream(src_node, SOA_NODE_ANY, object_id) : NULL;
     const struct CanardTransferMetadata meta = {
         .priority       = CanardPriorityNominal,
         .transfer_kind  = CanardTransferKindMessage,
         .port_id        = object_id,
         .remote_node_id = CANARD_NODE_ID_UNSET,
-        .transfer_id    = ci->msg_transfer_id,
+        .transfer_id    = stream != NULL ? stream->next_id : ci->msg_transfer_id++,
     };
-    const struct CanardPayload payload = { .size = data_len, .data = serialed_data };
-    ++ci->msg_transfer_id;
+    const struct CanardPayload payload = { .size = length, .data = data };
 
-    portENTER_CRITICAL(&soa_can_tx_lock);
     int32_t result = canardTxPush(&ci->tx_queue, &ci->canard,
-                                  tx_deadline_usec, &meta, payload,
+                                  deadline, &meta, payload,
                                   0, &ci->msg_expire);
-    portEXIT_CRITICAL(&soa_can_tx_lock);
+    if (result > 0 && stream != NULL)
+    {
+        ++stream->next_id;
+        stream->last_used = get_system_tick_usec();
+        start_tx_tracking(ci, (SoaTxTracking){
+            .callback = callback, .deadline = deadline, .token = token,
+            .service_id = object_id, .broadcast = true,
+        });
+    }
+    xSemaphoreGiveRecursive(soa_can_lock);
     return (result > 0) ? SOA_OK : SOA_NOT_OK;
 }
 
-int8_t soa_can_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
-                            uint16_t expect_id, uint16_t max_size, message_service_callback callback)
+int8_t soa_can_publish(uint8_t src_node, uint16_t object_id, uint8_t* serialed_data,
+                       size_t data_len, uint64_t tx_deadline_usec)
 {
+    return publish(src_node, object_id, serialed_data, data_len, tx_deadline_usec, NULL, 0);
+}
+
+int8_t soa_can_publish_tracked(uint8_t src_node, uint16_t object_id, const uint8_t* data,
+                               size_t length, uint64_t tx_deadline_usec,
+                               soa_can_sent_callback callback, uint32_t token)
+{
+    if (callback == NULL || token == 0 || tx_deadline_usec == 0) return SOA_NOT_OK;
+    return publish(src_node, object_id, data, length, tx_deadline_usec, callback, token);
+}
+
+static int8_t subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                        uint16_t expect_id, uint16_t max_size, message_service_callback callback,
+                        soa_can_receive_callback callback_with_source)
+{
+    if (soa_can_lock == NULL || (callback == NULL && callback_with_source == NULL)) return SOA_NOT_OK;
+    xSemaphoreTakeRecursive(soa_can_lock, portMAX_DELAY);
     Soa_CanInstance* ci = find_instance_by_node_id(own_node);
-    if (ci == NULL) return SOA_NOT_OK;
+    if (ci == NULL || ci->sub_index >= MAX_SUBSCRIPTIONS_PER_INST)
+    {
+        xSemaphoreGiveRecursive(soa_can_lock);
+        return SOA_NOT_OK;
+    }
 
-    if (ci->sub_index >= MAX_SUBSCRIPTIONS_PER_INST) return SOA_NOT_OK;
-
-    portENTER_CRITICAL(&soa_can_tx_lock);
-    int8_t result = canardRxSubscribe(&ci->canard, type, expect_id, max_size,
-                                      SOA_CAN_TID_TIMEOUT_USEC_,
-                                      &ci->subs[ci->sub_index++]);
-    portEXIT_CRITICAL(&soa_can_tx_lock);
+    /* A diagnostic exchange may deliver separate responses under the same transfer-ID. */
+    const uint64_t tid_timeout_us = type == SoaResponse && own_node >= SOA_DIAGNOSTIC_NODE_ID_MIN
+        ? 0 : SOA_CAN_TID_TIMEOUT_USEC_;
+    const int8_t result = canardRxSubscribe(&ci->canard, (enum CanardTransferKind)type,
+                                            expect_id, max_size, tid_timeout_us, &ci->subs[ci->sub_index]);
     if (result >= 0)
     {
-        for (size_t i = 0; i < MAX_MSG_SERVICES_PER_INST; i++)
-        {
-            if (ci->services[i].callback == NULL)
-            {
-                ci->services[i].src_node  = from_node;
-                ci->services[i].des_node  = own_node;
-                ci->services[i].port_id   = expect_id;
-                ci->services[i].type      = type;
-                ci->services[i].callback  = callback;
-                return SOA_OK;
-            }
-        }
+        ci->services[ci->sub_index++] = (can_message_service_t){
+            .src_node = from_node,
+            .des_node = own_node,
+            .port_id = expect_id,
+            .type = type,
+            .callback = callback,
+            .callback_with_source = callback_with_source,
+        };
     }
+    xSemaphoreGiveRecursive(soa_can_lock);
     return (result >= 0) ? SOA_OK : SOA_NOT_OK;
+}
+
+int8_t soa_can_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                         uint16_t expect_id, uint16_t max_size, message_service_callback callback)
+{
+    return subscribe(own_node, from_node, type, expect_id, max_size, callback, NULL);
+}
+
+int8_t soa_can_subscribe_with_source(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                                     uint16_t expect_id, uint16_t max_size, soa_can_receive_callback callback)
+{
+    return subscribe(own_node, from_node, type, expect_id, max_size, NULL, callback);
 }
 
 int8_t soa_can_subscribe_broadcast(uint8_t own_node, Soa_MessageType type,
@@ -490,37 +690,85 @@ int8_t soa_can_subscribe_broadcast(uint8_t own_node, Soa_MessageType type,
     return soa_can_subscribe(own_node, SOA_NODE_ANY, type, expect_id, max_size, callback);
 }
 
-int8_t soa_can_request_send(uint8_t src_node, uint8_t des_node,
-                            uint16_t service_id, uint8_t* serialed_data,
-                            size_t data_len, uint64_t tx_deadline_usec)
+/* Transport counters are keyed by stream and survive local rebinding. */
+static SoaTxStream* find_tx_stream(uint8_t source, uint8_t destination, uint16_t port_id)
 {
-    Soa_CanInstance* ci = find_instance_by_node_id(src_node);
-    if (ci == NULL) return SOA_NOT_OK;
+    SoaTxStream* oldest = &tx_streams[0];
+    for (size_t i = 0; i < TX_STREAM_CACHE_SIZE; ++i)
+    {
+        SoaTxStream* stream = &tx_streams[i];
+        if (stream->last_used && stream->source == source && stream->destination == destination &&
+            stream->service_id == port_id)
+            return stream;
+        if (stream->last_used < oldest->last_used) oldest = stream;
+    }
+    *oldest = (SoaTxStream){.source = source, .destination = destination, .service_id = port_id};
+    return oldest;
+}
 
+static int8_t request_send(uint8_t src_node, uint8_t des_node, uint16_t service_id,
+                           const uint8_t* data, size_t length, uint64_t deadline,
+                           soa_can_sent_callback callback, uint32_t token)
+{
+    if (soa_can_lock == NULL) return SOA_NOT_OK;
+    xSemaphoreTakeRecursive(soa_can_lock, portMAX_DELAY);
+    Soa_CanInstance* ci = find_instance_by_node_id(src_node);
+    if (ci == NULL || (callback != NULL && ci->tracking.callback != NULL))
+    {
+        xSemaphoreGiveRecursive(soa_can_lock);
+        return SOA_NOT_OK;
+    }
+
+    SoaTxStream* stream = callback != NULL ? find_tx_stream(src_node, des_node, service_id) : NULL;
     const struct CanardTransferMetadata meta = {
         .priority       = CanardPriorityNominal,
         .transfer_kind  = CanardTransferKindRequest,
         .port_id        = service_id,
         .remote_node_id = des_node,
-        .transfer_id    = ci->req_transfer_id,
+        .transfer_id    = stream != NULL ? stream->next_id : ci->req_transfer_id++,
     };
-    const struct CanardPayload payload = { .size = data_len, .data = serialed_data };
-    ++ci->req_transfer_id;
-
-    portENTER_CRITICAL(&soa_can_tx_lock);
-    int32_t result = canardTxPush(&ci->tx_queue, &ci->canard,
-                                  tx_deadline_usec, &meta, payload,
-                                  0, &ci->req_expire);
-    portEXIT_CRITICAL(&soa_can_tx_lock);
+    const struct CanardPayload payload = {.size = length, .data = data};
+    const int32_t result = canardTxPush(&ci->tx_queue, &ci->canard, deadline, &meta, payload,
+                                       0, &ci->req_expire);
+    if (result > 0 && stream != NULL)
+    {
+        ++stream->next_id;
+        stream->last_used = get_system_tick_usec();
+        start_tx_tracking(ci, (SoaTxTracking){
+            .callback = callback, .deadline = deadline, .token = token,
+            .service_id = service_id, .destination = des_node,
+        });
+    }
+    xSemaphoreGiveRecursive(soa_can_lock);
     return (result > 0) ? SOA_OK : SOA_NOT_OK;
+}
+
+int8_t soa_can_request_send(uint8_t src_node, uint8_t des_node, uint16_t service_id,
+                             uint8_t* serialed_data, size_t data_len, uint64_t tx_deadline_usec)
+{
+    return request_send(src_node, des_node, service_id, serialed_data, data_len, tx_deadline_usec, NULL, 0);
+}
+
+int8_t soa_can_request_send_tracked(uint8_t src_node, uint8_t des_node, uint16_t service_id,
+                                   const uint8_t* data, size_t length, uint64_t tx_deadline_usec,
+                                   soa_can_sent_callback callback, uint32_t token)
+{
+    if (callback == NULL || token == 0 || tx_deadline_usec == 0) return SOA_NOT_OK;
+    return request_send(src_node, des_node, service_id, data, length, tx_deadline_usec, callback, token);
 }
 
 int8_t soa_can_response_send(uint8_t src_node, uint8_t des_node,
                              uint16_t service_id, uint8_t* serialed_data,
                              size_t data_len, uint64_t tx_deadline_usec)
 {
+    if (soa_can_lock == NULL) return SOA_NOT_OK;
+    xSemaphoreTakeRecursive(soa_can_lock, portMAX_DELAY);
     Soa_CanInstance* ci = find_instance_by_node_id(src_node);
-    if (ci == NULL) return SOA_NOT_OK;
+    if (ci == NULL)
+    {
+        xSemaphoreGiveRecursive(soa_can_lock);
+        return SOA_NOT_OK;
+    }
 
     const struct CanardTransferMetadata meta = {
         .priority       = CanardPriorityNominal,
@@ -532,20 +780,22 @@ int8_t soa_can_response_send(uint8_t src_node, uint8_t des_node,
     const struct CanardPayload payload = { .size = data_len, .data = serialed_data };
     ++ci->rsp_transfer_id;
 
-    portENTER_CRITICAL(&soa_can_tx_lock);
     int32_t result = canardTxPush(&ci->tx_queue, &ci->canard,
                                   tx_deadline_usec, &meta, payload,
                                   0, &ci->rsp_expire);
-    portEXIT_CRITICAL(&soa_can_tx_lock);
+    xSemaphoreGiveRecursive(soa_can_lock);
     return (result > 0) ? SOA_OK : SOA_NOT_OK;
 }
 
 uint8_t soa_can_get_instance_count(void)
 {
+    if (soa_can_lock == NULL) return 0;
+    xSemaphoreTakeRecursive(soa_can_lock, portMAX_DELAY);
     uint8_t cnt = 0;
     for (uint8_t i = 0; i < SOA_CAN_MAX_INSTANCES; i++)
     {
         if (can_inst[i].active) cnt++;
     }
+    xSemaphoreGiveRecursive(soa_can_lock);
     return cnt;
 }
