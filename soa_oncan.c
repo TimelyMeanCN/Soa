@@ -64,6 +64,7 @@ typedef struct
     Soa_MessageType     type;
     message_service_callback callback;
     soa_can_receive_callback callback_with_source;
+    soa_receive_callback callback_with_info;
 } can_message_service_t;
 
 typedef struct
@@ -327,11 +328,26 @@ static void process_rx_frame(const CanRxFrame* f)
                 rx_transfer.metadata.remote_node_id,
                 rx_transfer.metadata.port_id,
                 (Soa_MessageType)rx_transfer.metadata.transfer_kind);
-            if (delivery != NULL && delivery->callback_with_source != NULL)
-                delivery->callback_with_source(rx_transfer.metadata.remote_node_id, rx_transfer.payload.data,
-                                               rx_transfer.payload.size, f->received_at);
-            else if (delivery != NULL)
-                delivery->callback(rx_transfer.payload.data, rx_transfer.payload.size);
+            if (delivery != NULL)
+            {
+                if (delivery->callback_with_info != NULL)
+                {
+                    const soa_rx_info_t info = {
+                        .received_at_us = f->received_at,
+                        .path = SOA_PATH_CAN,
+                        .type = (Soa_MessageType)rx_transfer.metadata.transfer_kind,
+                        .port_id = rx_transfer.metadata.port_id,
+                        .source_node = rx_transfer.metadata.remote_node_id,
+                        .local_node = ci->canard.node_id,
+                    };
+                    delivery->callback_with_info(rx_transfer.payload.data, rx_transfer.payload.size, &info);
+                }
+                else if (delivery->callback_with_source != NULL)
+                    delivery->callback_with_source(rx_transfer.metadata.remote_node_id, rx_transfer.payload.data,
+                                                   rx_transfer.payload.size, f->received_at);
+                else
+                    delivery->callback(rx_transfer.payload.data, rx_transfer.payload.size);
+            }
             ci->canard.memory.deallocate(NULL, 0,
                 rx_transfer.payload.data);
         }
@@ -649,7 +665,8 @@ static int8_t register_subscription(Soa_CanInstance* ci, can_message_service_t s
     const can_message_service_t* existing = find_subscription(ci, service.src_node, service.port_id, service.type);
     const bool duplicate = existing != NULL && existing->src_node == service.src_node;
     if (duplicate && (existing->callback != service.callback ||
-                      existing->callback_with_source != service.callback_with_source))
+                      existing->callback_with_source != service.callback_with_source ||
+                      existing->callback_with_info != service.callback_with_info))
         return SOA_NOT_OK;
     if (!duplicate && ci->service_count >= MAX_MSG_SERVICES_PER_INST)
         return SOA_NOT_OK;
@@ -682,15 +699,17 @@ static int8_t register_subscription(Soa_CanInstance* ci, can_message_service_t s
 
 static int8_t subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
                         uint16_t expect_id, uint16_t max_size, message_service_callback callback,
-                        soa_can_receive_callback callback_with_source)
+                        soa_can_receive_callback callback_with_source, soa_receive_callback callback_with_info)
 {
-    if (soa_can_lock == NULL || (callback == NULL && callback_with_source == NULL)) return SOA_NOT_OK;
+    if (soa_can_lock == NULL || (callback == NULL && callback_with_source == NULL && callback_with_info == NULL))
+        return SOA_NOT_OK;
     const can_message_service_t service = {
         .src_node = from_node,
         .port_id = expect_id,
         .type = type,
         .callback = callback,
         .callback_with_source = callback_with_source,
+        .callback_with_info = callback_with_info,
     };
     xSemaphoreTakeRecursive(soa_can_lock, portMAX_DELAY);
     Soa_CanInstance* ci = find_instance_by_node_id(own_node);
@@ -702,13 +721,25 @@ static int8_t subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType typ
 int8_t soa_can_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
                          uint16_t expect_id, uint16_t max_size, message_service_callback callback)
 {
-    return subscribe(own_node, from_node, type, expect_id, max_size, callback, NULL);
+    return subscribe(own_node, from_node, type, expect_id, max_size, callback, NULL, NULL);
 }
 
 int8_t soa_can_subscribe_with_source(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
                                      uint16_t expect_id, uint16_t max_size, soa_can_receive_callback callback)
 {
-    return subscribe(own_node, from_node, type, expect_id, max_size, NULL, callback);
+    return subscribe(own_node, from_node, type, expect_id, max_size, NULL, callback, NULL);
+}
+
+int8_t soa_can_subscribe_with_info(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                                   uint16_t port_id, uint16_t max_size, soa_receive_callback callback)
+{
+    return subscribe(own_node, from_node, type, port_id, max_size, NULL, NULL, callback);
+}
+
+int8_t soa_can_subscribe_broadcast_with_info(uint8_t own_node, uint16_t object_id, uint16_t max_size,
+                                             soa_receive_callback callback)
+{
+    return soa_can_subscribe_with_info(own_node, SOA_NODE_ANY, SoaBroadcast, object_id, max_size, callback);
 }
 
 int8_t soa_can_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,

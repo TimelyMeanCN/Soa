@@ -2,6 +2,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "esp_timer.h"
 #include <string.h>
 
 #define MAX_IPC_SUBSCRIPTIONS_PER_INST  16U
@@ -33,6 +34,7 @@ typedef struct
     uint16_t            port_id;
     Soa_MessageType     type;
     message_service_callback callback;
+    soa_receive_callback callback_with_info;
 } ipc_message_service_t;
 
 typedef struct
@@ -47,6 +49,7 @@ typedef struct
 /* Queue item: metadata + data copy */
 typedef struct
 {
+    uint64_t        received_at_us;
     uint8_t         src_node;
     uint8_t         des_node;   /* IPC_BROADCAST_NODE = broadcast */
     uint16_t        port_id;
@@ -77,20 +80,16 @@ static Soa_IpcInstance* find_instance_by_node_id(uint8_t node_id)
     return NULL;
 }
 
-static message_service_callback find_callback(Soa_IpcInstance* ci,
-                                              uint8_t src_node,
-                                              uint16_t port_id,
-                                              Soa_MessageType type)
+static const ipc_message_service_t* find_subscription(const Soa_IpcInstance* ci, const IpcQueueItem* item)
 {
     for (size_t i = 0; i < MAX_IPC_SERVICES_PER_INST; i++)
     {
-        if ((ci->services[i].callback != NULL) &&
-            (ci->services[i].src_node == src_node ||
-             ci->services[i].src_node == SOA_NODE_ANY) &&
-            (ci->services[i].port_id  == port_id) &&
-            (ci->services[i].type     == type))
+        const ipc_message_service_t* service = &ci->services[i];
+        if ((service->callback != NULL || service->callback_with_info != NULL) &&
+            (service->src_node == item->src_node || service->src_node == SOA_NODE_ANY) &&
+            service->port_id == item->port_id && service->type == item->type)
         {
-            return ci->services[i].callback;
+            return service;
         }
     }
     return NULL;
@@ -122,6 +121,7 @@ static int8_t enqueue_msg(uint8_t src_node, uint8_t des_node,
     if ((des_node == IPC_BROADCAST_NODE) != (type == SoaBroadcast)) return SOA_NOT_OK;
 
     IpcQueueItem item;
+    item.received_at_us = esp_timer_get_time();
     item.src_node = src_node;
     item.des_node = des_node;
     item.port_id  = port_id;
@@ -138,6 +138,28 @@ static int8_t enqueue_msg(uint8_t src_node, uint8_t des_node,
 
 /* ---- Dispatch: process one dequeued message ---- */
 
+static void deliver(const Soa_IpcInstance* ci, const IpcQueueItem* item)
+{
+    const ipc_message_service_t* service = find_subscription(ci, item);
+    if (service == NULL) return;
+    if (service->callback_with_info != NULL)
+    {
+        const soa_rx_info_t info = {
+            .received_at_us = item->received_at_us,
+            .path = SOA_PATH_IPC,
+            .type = item->type,
+            .port_id = item->port_id,
+            .source_node = item->src_node,
+            .local_node = ci->node_id,
+        };
+        service->callback_with_info(item->data, item->data_len, &info);
+    }
+    else
+    {
+        service->callback(item->data, item->data_len);
+    }
+}
+
 static void dispatch_broadcast(const IpcQueueItem* item)
 {
     for (uint8_t i = 0; i < SOA_IPC_MAX_INSTANCES; i++)
@@ -148,12 +170,7 @@ static void dispatch_broadcast(const IpcQueueItem* item)
         if (!has_subscription(ci, item->port_id, SoaBroadcast, item->data_len))
             continue;
 
-        message_service_callback cb = find_callback(ci, item->src_node,
-                                                    item->port_id, SoaBroadcast);
-        if (cb)
-        {
-            cb(item->data, item->data_len);
-        }
+        deliver(ci, item);
     }
 }
 
@@ -162,12 +179,7 @@ static void dispatch_unicast(const IpcQueueItem* item)
     Soa_IpcInstance* ci = find_instance_by_node_id(item->des_node);
     if (ci == NULL) return;
 
-    message_service_callback cb = find_callback(ci, item->src_node,
-                                                item->port_id, item->type);
-    if (cb)
-    {
-        cb(item->data, item->data_len);
-    }
+    deliver(ci, item);
 }
 
 /* ---- IPC background task ---- */
@@ -238,35 +250,49 @@ int8_t soa_ipc_publish(uint8_t src_node, uint16_t object_id,
 }
 #endif
 
-int8_t soa_ipc_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
-                            uint16_t expect_id, uint16_t max_size, message_service_callback callback)
+static int8_t subscribe_ipc(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                            uint16_t port_id, uint16_t max_size, message_service_callback callback,
+                            soa_receive_callback callback_with_info)
 {
     Soa_IpcInstance* ci = find_instance_by_node_id(own_node);
-    if (ci == NULL || callback == NULL) return SOA_NOT_OK;
+    if (ci == NULL || (callback == NULL && callback_with_info == NULL)) return SOA_NOT_OK;
 
     if (ci->sub_index >= MAX_IPC_SUBSCRIPTIONS_PER_INST) return SOA_NOT_OK;
 
     /* Store subscription filter */
-    ci->subs[ci->sub_index].port_id  = expect_id;
+    ci->subs[ci->sub_index].port_id  = port_id;
     ci->subs[ci->sub_index].type     = type;
     ci->subs[ci->sub_index].max_size = max_size;
 
     /* Store callback in service table */
     for (size_t i = 0; i < MAX_IPC_SERVICES_PER_INST; i++)
     {
-        if (ci->services[i].callback == NULL)
+        if (ci->services[i].callback == NULL && ci->services[i].callback_with_info == NULL)
         {
             ci->services[i].src_node = from_node;
             ci->services[i].des_node = own_node;
-            ci->services[i].port_id  = expect_id;
+            ci->services[i].port_id  = port_id;
             ci->services[i].type     = type;
             ci->services[i].callback = callback;
+            ci->services[i].callback_with_info = callback_with_info;
             break;
         }
     }
 
     ci->sub_index++;
     return SOA_OK;
+}
+
+int8_t soa_ipc_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                         uint16_t expect_id, uint16_t max_size, message_service_callback callback)
+{
+    return subscribe_ipc(own_node, from_node, type, expect_id, max_size, callback, NULL);
+}
+
+int8_t soa_ipc_subscribe_with_info(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                                   uint16_t port_id, uint16_t max_size, soa_receive_callback callback)
+{
+    return subscribe_ipc(own_node, from_node, type, port_id, max_size, NULL, callback);
 }
 
 int8_t soa_ipc_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,

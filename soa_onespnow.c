@@ -40,6 +40,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_now.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 
 #include "freertos/FreeRTOS.h"
@@ -73,6 +74,12 @@ typedef struct __attribute__((packed))
     uint8_t  data[SOA_ESPNOW_MAX_PAYLOAD];
 } SoaEspNowFrame;
 
+typedef struct
+{
+    uint64_t received_at_us;
+    SoaEspNowFrame frame;
+} SoaEspNowRxItem;
+
 /* ---- 实例 / 订阅 / peer 表 ---- */
 
 typedef struct
@@ -83,6 +90,7 @@ typedef struct
     uint16_t                port_id;
     uint16_t                max_size;
     message_service_callback callback;
+    soa_receive_callback callback_with_info;
 } SoaEspNowSub;
 
 typedef struct
@@ -110,7 +118,7 @@ static const uint8_t s_broadcast_mac[SOA_ESPNOW_MAC_LEN] =
 static QueueHandle_t   s_queue;
 static TaskHandle_t    s_task_handle;
 static StaticQueue_t   s_queue_cb;
-static uint8_t         s_queue_buf[SOA_ESPNOW_QUEUE_DEPTH * sizeof(SoaEspNowFrame)];
+static uint8_t         s_queue_buf[SOA_ESPNOW_QUEUE_DEPTH * sizeof(SoaEspNowRxItem)];
 static StackType_t     s_task_stack[SOA_ESPNOW_TASK_STACK / sizeof(StackType_t)];
 static StaticTask_t    s_task_tcb;
 
@@ -170,11 +178,7 @@ static SoaEspNowPeer* alloc_peer_slot(void)
     return NULL;
 }
 
-static message_service_callback find_callback(SoaEspNowInstance* ci,
-                                              uint8_t src_node,
-                                              uint16_t port_id,
-                                              Soa_MessageType type,
-                                              size_t data_len)
+static const SoaEspNowSub* find_subscription(const SoaEspNowInstance* ci, const SoaEspNowFrame* frame)
 {
     if (ci == NULL)
     {
@@ -183,23 +187,23 @@ static message_service_callback find_callback(SoaEspNowInstance* ci,
     for (uint8_t i = 0; i < ci->sub_count; i++)
     {
         const SoaEspNowSub* s = &ci->subs[i];
-        if (s->used == 0 || s->callback == NULL)
+        if (s->used == 0)
         {
             continue;
         }
-        if (s->type != type || s->port_id != port_id)
+        if (s->type != (Soa_MessageType)frame->type || s->port_id != frame->port_id)
         {
             continue;
         }
-        if (s->src_node != SOA_NODE_ANY && s->src_node != src_node)
+        if (s->src_node != SOA_NODE_ANY && s->src_node != frame->src_node)
         {
             continue;
         }
-        if (data_len > s->max_size)
+        if (frame->data_len > s->max_size)
         {
             continue;
         }
-        return s->callback;
+        return s;
     }
     return NULL;
 }
@@ -246,11 +250,10 @@ static void espnow_recv_cb(const esp_now_recv_info_t* info,
      *    data_len 字节, 直接 xQueueSend(s_queue, f, ...) 会按 sizeof(帧) 拷贝,
      *    读到驱动缓冲区之外。
      */
-    SoaEspNowFrame frame;
-    memset(&frame, 0, sizeof(frame));
-    memcpy(&frame, data, (size_t)data_len);
+    SoaEspNowRxItem item = {.received_at_us = esp_timer_get_time()};
+    memcpy(&item.frame, data, (size_t)data_len);
 
-    if (s_queue == NULL || xQueueSend(s_queue, &frame, 0) != pdTRUE)
+    if (s_queue == NULL || xQueueSend(s_queue, &item, 0) != pdTRUE)
     {
         ESP_LOGD(TAG, "接收队列满, 丢弃一帧");
     }
@@ -269,8 +272,32 @@ static void espnow_send_cb(const esp_now_send_info_t* tx_info,
 
 /* ---- 分发 ---- */
 
-static void dispatch_frame(const SoaEspNowFrame* f)
+static void deliver(const SoaEspNowInstance* ci, const SoaEspNowRxItem* item)
 {
+    const SoaEspNowFrame* frame = &item->frame;
+    const SoaEspNowSub* sub = find_subscription(ci, frame);
+    if (sub == NULL) return;
+    if (sub->callback_with_info != NULL)
+    {
+        const soa_rx_info_t info = {
+            .received_at_us = item->received_at_us,
+            .path = SOA_PATH_ESPNOW,
+            .type = (Soa_MessageType)frame->type,
+            .port_id = frame->port_id,
+            .source_node = frame->src_node,
+            .local_node = ci->node_id,
+        };
+        sub->callback_with_info(frame->data, frame->data_len, &info);
+    }
+    else
+    {
+        sub->callback(frame->data, frame->data_len);
+    }
+}
+
+static void dispatch_frame(const SoaEspNowRxItem* item)
+{
+    const SoaEspNowFrame* f = &item->frame;
     if (f->des_node == SOA_ESPNOW_BROADCAST_NODE)
     {
         for (uint8_t i = 0; i < SOA_ESPNOW_MAX_INSTANCES; i++)
@@ -280,14 +307,7 @@ static void dispatch_frame(const SoaEspNowFrame* f)
             {
                 continue;
             }
-            message_service_callback cb = find_callback(ci, f->src_node,
-                                                        f->port_id,
-                                                        (Soa_MessageType)f->type,
-                                                        f->data_len);
-            if (cb)
-            {
-                cb(f->data, f->data_len);
-            }
+            deliver(ci, item);
         }
         return;
     }
@@ -297,25 +317,19 @@ static void dispatch_frame(const SoaEspNowFrame* f)
     {
         return;
     }
-    message_service_callback cb = find_callback(ci, f->src_node, f->port_id,
-                                                (Soa_MessageType)f->type,
-                                                f->data_len);
-    if (cb)
-    {
-        cb(f->data, f->data_len);
-    }
+    deliver(ci, item);
 }
 
 static void soa_espnow_task(void* arg)
 {
     (void)arg;
-    SoaEspNowFrame frame;
+    SoaEspNowRxItem item;
 
     for (;;)
     {
-        if (xQueueReceive(s_queue, &frame, portMAX_DELAY) == pdTRUE)
+        if (xQueueReceive(s_queue, &item, portMAX_DELAY) == pdTRUE)
         {
-            dispatch_frame(&frame);
+            dispatch_frame(&item);
         }
     }
 }
@@ -520,7 +534,7 @@ void soa_espnow_init(void)
         s_bcast_peer_ok = false;
         s_init_warned   = false;
 
-        s_queue = xQueueCreateStatic(SOA_ESPNOW_QUEUE_DEPTH, sizeof(SoaEspNowFrame),
+        s_queue = xQueueCreateStatic(SOA_ESPNOW_QUEUE_DEPTH, sizeof(SoaEspNowRxItem),
                                      s_queue_buf, &s_queue_cb);
         s_task_handle = xTaskCreateStatic(soa_espnow_task, "soa_espnow",
                                           SOA_ESPNOW_TASK_STACK, NULL,
@@ -715,12 +729,12 @@ int8_t soa_espnow_publish(uint8_t src_node, uint16_t object_id,
                        object_id, serialed_data, data_len);
 }
 
-int8_t soa_espnow_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
-                            uint16_t expect_id, uint16_t max_size,
-                            message_service_callback callback)
+static int8_t subscribe_espnow(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                               uint16_t port_id, uint16_t max_size, message_service_callback callback,
+                               soa_receive_callback callback_with_info)
 {
     SoaEspNowInstance* ci = find_instance_by_node_id(own_node);
-    if (ci == NULL || callback == NULL)
+    if (ci == NULL || (callback == NULL && callback_with_info == NULL))
     {
         return SOA_NOT_OK;
     }
@@ -733,10 +747,23 @@ int8_t soa_espnow_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType
     sub->used     = 1;
     sub->src_node = from_node;
     sub->type     = type;
-    sub->port_id  = expect_id;
+    sub->port_id  = port_id;
     sub->max_size = max_size;
     sub->callback = callback;
+    sub->callback_with_info = callback_with_info;
     return SOA_OK;
+}
+
+int8_t soa_espnow_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                            uint16_t expect_id, uint16_t max_size, message_service_callback callback)
+{
+    return subscribe_espnow(own_node, from_node, type, expect_id, max_size, callback, NULL);
+}
+
+int8_t soa_espnow_subscribe_with_info(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                                     uint16_t port_id, uint16_t max_size, soa_receive_callback callback)
+{
+    return subscribe_espnow(own_node, from_node, type, port_id, max_size, NULL, callback);
 }
 
 int8_t soa_espnow_request_send(uint8_t src_node, uint8_t des_node,
@@ -787,6 +814,18 @@ uint8_t soa_espnow_get_instance_count(void)
  */
 void soa_espnow_init(void)
 {
+}
+
+int8_t soa_espnow_subscribe_with_info(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                                     uint16_t port_id, uint16_t max_size, soa_receive_callback callback)
+{
+    (void)own_node;
+    (void)from_node;
+    (void)type;
+    (void)port_id;
+    (void)max_size;
+    (void)callback;
+    return SOA_NOT_OK;
 }
 
 int8_t soa_espnow_create(uint8_t node_id)

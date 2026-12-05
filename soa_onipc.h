@@ -22,6 +22,8 @@ int8_t soa_ipc_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType ty
 
 int8_t soa_ipc_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
                                    message_service_callback callback);
+int8_t soa_ipc_subscribe_with_info(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                                   uint16_t port_id, uint16_t max_size, soa_receive_callback callback);
 
 int8_t soa_ipc_request_send(uint8_t src_node, uint8_t des_node,
                             uint16_t service_id, uint8_t* serialed_data,

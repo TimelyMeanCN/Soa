@@ -46,21 +46,21 @@ int8_t soa_publish(uint8_t source_node, uint16_t object_id,
 #endif
 
 int8_t soa_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
-                     uint16_t expect_id, uint16_t max_size, message_service_callback callback)
+                     uint16_t port_id, uint16_t max_size, soa_receive_callback callback)
 {
-    return soa_router_subscribe(own_node, from_node, type, expect_id, max_size, callback);
+    return soa_router_subscribe(own_node, from_node, type, port_id, max_size, callback);
 }
 
 int8_t soa_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
-                               message_service_callback callback)
+                               soa_receive_callback callback)
 {
-    return soa_router_subscribe_broadcast(own_node, object_id, max_size, callback);
+    return soa_subscribe(own_node, SOA_NODE_ANY, SoaBroadcast, object_id, max_size, callback);
 }
 
 int8_t soa_subscribe_response_from_any(uint8_t own_node, uint16_t service_id, uint16_t max_size,
-                                       message_service_callback callback)
+                                       soa_receive_callback callback)
 {
-    return soa_router_subscribe_response_from_any(own_node, service_id, max_size, callback);
+    return soa_subscribe(own_node, SOA_NODE_ANY, SoaResponse, service_id, max_size, callback);
 }
 
 int8_t soa_request_send(uint8_t src_node, uint8_t des_node,

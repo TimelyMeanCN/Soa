@@ -46,6 +46,11 @@ int8_t soa_can_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType ty
 int8_t soa_can_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
                                    message_service_callback callback);
 
+int8_t soa_can_subscribe_with_info(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                                   uint16_t port_id, uint16_t max_size, soa_receive_callback callback);
+int8_t soa_can_subscribe_broadcast_with_info(uint8_t own_node, uint16_t object_id, uint16_t max_size,
+                                             soa_receive_callback callback);
+
 /** Receive the source node and timestamp of a reassembled transfer. */
 typedef void (*soa_can_receive_callback)(uint8_t source, const uint8_t* data, size_t length,
                                         uint64_t received_at);

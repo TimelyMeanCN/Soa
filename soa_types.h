@@ -34,6 +34,25 @@ typedef enum {
     SoaRequest   = 2,
 } Soa_MessageType;
 
+typedef enum {
+    SOA_PATH_CAN     = 0,
+    SOA_PATH_IPC     = 1,
+    SOA_PATH_UART    = 2,
+    SOA_PATH_ESPNOW  = 3,
+    SOA_PATH_UNKNOWN = 0xFF,
+} Soa_PathType;
+
+typedef struct {
+    uint64_t received_at_us;  /**< Local monotonic ingress time, taken from the last frame on CAN. */
+    Soa_PathType path;
+    Soa_MessageType type;
+    uint16_t port_id;
+    uint8_t source_node;  /**< SOA_NODE_ANY if the transport reports an anonymous sender. */
+    uint8_t local_node;   /**< Local subscriber, including for broadcasts. */
+} soa_rx_info_t;
+
 typedef void (*message_service_callback)(const uint8_t* data, size_t data_len);
+/** Both data and info are borrowed for the duration of the callback. */
+typedef void (*soa_receive_callback)(const uint8_t* data, size_t data_len, const soa_rx_info_t* info);
 
 #endif /* _SOA_TYPES_H_ */
