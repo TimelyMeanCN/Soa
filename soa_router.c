@@ -110,12 +110,23 @@ int8_t soa_router_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType
     }
 }
 
-int8_t soa_router_subscribe_broadcast(uint8_t own_node, Soa_MessageType type, uint16_t expect_id, uint16_t max_size, message_service_callback callback)
+int8_t soa_router_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
+                                      message_service_callback callback)
 {
-    int8_t r1 = soa_can_subscribe_broadcast(own_node, type, expect_id, max_size, callback);
-    int8_t r2 = soa_ipc_subscribe_broadcast(own_node, type, expect_id, max_size, callback);
-    int8_t r3 = soa_uart_subscribe_broadcast(own_node, type, expect_id, max_size, callback);
-    int8_t r4 = soa_espnow_subscribe_broadcast(own_node, type, expect_id, max_size, callback);
+    int8_t r1 = soa_can_subscribe_broadcast(own_node, object_id, max_size, callback);
+    int8_t r2 = soa_ipc_subscribe_broadcast(own_node, object_id, max_size, callback);
+    int8_t r3 = soa_uart_subscribe_broadcast(own_node, object_id, max_size, callback);
+    int8_t r4 = soa_espnow_subscribe_broadcast(own_node, object_id, max_size, callback);
+    return (r1 == SOA_OK || r2 == SOA_OK || r3 == SOA_OK || r4 == SOA_OK) ? SOA_OK : SOA_NOT_OK;
+}
+
+int8_t soa_router_subscribe_response_from_any(uint8_t own_node, uint16_t service_id, uint16_t max_size,
+                                              message_service_callback callback)
+{
+    int8_t r1 = soa_can_subscribe(own_node, SOA_NODE_ANY, SoaResponse, service_id, max_size, callback);
+    int8_t r2 = soa_ipc_subscribe(own_node, SOA_NODE_ANY, SoaResponse, service_id, max_size, callback);
+    int8_t r3 = soa_uart_subscribe(own_node, SOA_NODE_ANY, SoaResponse, service_id, max_size, callback);
+    int8_t r4 = soa_espnow_subscribe(own_node, SOA_NODE_ANY, SoaResponse, service_id, max_size, callback);
     return (r1 == SOA_OK || r2 == SOA_OK || r3 == SOA_OK || r4 == SOA_OK) ? SOA_OK : SOA_NOT_OK;
 }
 

@@ -119,6 +119,7 @@ static int8_t enqueue_msg(uint8_t src_node, uint8_t des_node,
 {
     if (ipc_queue == NULL) return SOA_NOT_OK;
     if (data_len > IPC_MSG_MAX_PAYLOAD) return SOA_NOT_OK;
+    if ((des_node == IPC_BROADCAST_NODE) != (type == SoaBroadcast)) return SOA_NOT_OK;
 
     IpcQueueItem item;
     item.src_node = src_node;
@@ -241,7 +242,7 @@ int8_t soa_ipc_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType ty
                             uint16_t expect_id, uint16_t max_size, message_service_callback callback)
 {
     Soa_IpcInstance* ci = find_instance_by_node_id(own_node);
-    if (ci == NULL) return SOA_NOT_OK;
+    if (ci == NULL || callback == NULL) return SOA_NOT_OK;
 
     if (ci->sub_index >= MAX_IPC_SUBSCRIPTIONS_PER_INST) return SOA_NOT_OK;
 
@@ -268,32 +269,10 @@ int8_t soa_ipc_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType ty
     return SOA_OK;
 }
 
-int8_t soa_ipc_subscribe_broadcast(uint8_t own_node, Soa_MessageType type, uint16_t expect_id, uint16_t max_size, message_service_callback callback)
+int8_t soa_ipc_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
+                                   message_service_callback callback)
 {
-    Soa_IpcInstance* ci = find_instance_by_node_id(own_node);
-    if (ci == NULL) return SOA_NOT_OK;
-
-    if (ci->sub_index >= MAX_IPC_SUBSCRIPTIONS_PER_INST) return SOA_NOT_OK;
-
-    ci->subs[ci->sub_index].port_id  = expect_id;
-    ci->subs[ci->sub_index].type     = type;
-    ci->subs[ci->sub_index].max_size = max_size;
-
-    for (size_t i = 0; i < MAX_IPC_SERVICES_PER_INST; i++)
-    {
-        if (ci->services[i].callback == NULL)
-        {
-            ci->services[i].src_node = SOA_NODE_ANY;
-            ci->services[i].des_node = own_node;
-            ci->services[i].port_id  = expect_id;
-            ci->services[i].type     = type;
-            ci->services[i].callback = callback;
-            break;
-        }
-    }
-
-    ci->sub_index++;
-    return SOA_OK;
+    return soa_ipc_subscribe(own_node, SOA_NODE_ANY, SoaBroadcast, object_id, max_size, callback);
 }
 
 int8_t soa_ipc_request_send(uint8_t src_node, uint8_t des_node,

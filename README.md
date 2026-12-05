@@ -42,6 +42,7 @@ flowchart TB
         A3["soa_subscribe(own,from)"]
         A4["soa_publish(source,object_id)"]
         A5["soa_subscribe_broadcast(own)"]
+        A6["soa_subscribe_response_from_any(own)"]
     end
     subgraph RT["soa_router_get_route_path"]
         LUT["查 (src,des) 节点对<br/>SOA_PATH_* 之一<br/>查不到 = SOA_PATH_UNKNOWN"]
@@ -57,6 +58,7 @@ flowchart TB
     LUT --> ONE
     A4 --> ALL
     A5 --> ALL
+    A6 --> ALL
 ```
 
 | API | 用路由表？ | 含义 |
@@ -65,10 +67,14 @@ flowchart TB
 | `soa_response_send(src, des, service_id, ...)` | ✅ 同上 | 服务端回一次响应 |
 | `soa_subscribe(own, from, type, expect_id, ...)` | ✅ 走 `(own,from)` 查到的 path | 点对点订阅，必须在**先建路由**之后调用，否则返回 `SOA_NOT_OK` |
 | `soa_publish(source, object_id, ...)` | ❌ 广撒到全部传输 | 广播发布（canard port = `object_id`） |
-| `soa_subscribe_broadcast(own, type, expect_id, ...)` | ❌ 在全部传输上挂回调 | 广播订阅 |
+| `soa_subscribe_broadcast(own, object_id, ...)` | ❌ 尝试在该本地节点已注册的传输上挂回调 | 接收任意发布者的 `SoaBroadcast` 对象 |
+| `soa_subscribe_response_from_any(own, service_id, ...)` | ❌ 尝试在该本地节点已注册的传输上挂回调 | 接收任意来源发给该本地节点的 `SoaResponse` |
 
 所以：**请求/应答和点对点订阅一定要先 `soa_create_route_path(a, b, path)`**；
-广播则天生跨传输（在每种已初始化的传输上各发/收一次）。
+广播发布和上述两个接收接口会尝试全部传输。节点在哪些传输上注册，就能在哪些传输上使用该接口。
+旧的五参数广播订阅调用要按原 `type` 迁移。`SoaBroadcast` 使用四参数的 `soa_subscribe_broadcast()`，
+`SoaResponse` 使用 `soa_subscribe_response_from_any()`。任意来源的 `SoaRequest` 可在对应传输层使用
+`*_subscribe(own, SOA_NODE_ANY, SoaRequest, service_id, ...)`。功能诊断的应答走广播对象，使用带发送节点和接收时间的 `soa_can_subscribe_broadcast_with_source()`。
 
 ## 本仓库中的典型接线
 
@@ -76,8 +82,7 @@ flowchart TB
 soa_init();                                          /* 初始化全部传输 */
 soa_create_node(HUI_NODE_ID, SOA_NODE_ESPNOW);       /* id=6 登记到 ESP-NOW */
 soa_create_route_path(HUI_NODE_ID, MASTER_NODE_ID,   /* (6,2) 这对节点 */
-                      SOA_PATH_ESPNOW);              /* 走 ESP-NOW */
-soa_subscribe_broadcast(HUI_NODE_ID, SoaBroadcast,
-                        6152u, sizeof(HostHeartbeat), on_host_heartbeat);
+                          SOA_PATH_ESPNOW);              /* 走 ESP-NOW */
+soa_subscribe_broadcast(HUI_NODE_ID, 6152u, sizeof(HostHeartbeat), on_host_heartbeat);
 HuiRpc 系列内部调用 soa_request_send(HUI_NODE_ID, MASTER_NODE_ID, 301/302/303, ...)
 ```

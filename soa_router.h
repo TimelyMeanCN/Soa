@@ -47,7 +47,10 @@ int8_t soa_router_publish(uint8_t source_node, uint16_t object_id,
 int8_t soa_router_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
                             uint16_t expect_id, uint16_t max_size, message_service_callback callback);
 
-int8_t soa_router_subscribe_broadcast(uint8_t own_node, Soa_MessageType type, uint16_t expect_id, uint16_t max_size, message_service_callback callback);
+int8_t soa_router_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
+                                      message_service_callback callback);
+int8_t soa_router_subscribe_response_from_any(uint8_t own_node, uint16_t service_id, uint16_t max_size,
+                                              message_service_callback callback);
 /**
  * @brief Send a request via the transport determined by (src, des) route.
  */

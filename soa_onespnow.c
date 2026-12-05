@@ -235,6 +235,10 @@ static void espnow_recv_cb(const esp_now_recv_info_t* info,
     {
         return;
     }
+    if ((f->des_node == SOA_ESPNOW_BROADCAST_NODE) != (f->type == (uint8_t)SoaBroadcast))
+    {
+        return;
+    }
 
     /*
      * 回调里不跑应用逻辑: 整帧入队, 由 soa_espnow 任务分发 (队列满就丢)。
@@ -442,6 +446,10 @@ static int8_t espnow_send(uint8_t src_node, uint8_t des_node,
                           Soa_MessageType type, uint16_t port_id,
                           const uint8_t* serialed_data, size_t data_len)
 {
+    if ((des_node == SOA_ESPNOW_BROADCAST_NODE) != (type == SoaBroadcast))
+    {
+        return SOA_NOT_OK;
+    }
     if (data_len > SOA_ESPNOW_MAX_PAYLOAD || (serialed_data == NULL && data_len > 0))
     {
         ESP_LOGW(TAG, "payload %u 超过单帧上限 %u, 拒绝发送",
@@ -731,14 +739,6 @@ int8_t soa_espnow_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType
     return SOA_OK;
 }
 
-int8_t soa_espnow_subscribe_broadcast(uint8_t own_node, Soa_MessageType type,
-                                      uint16_t expect_id, uint16_t max_size,
-                                      message_service_callback callback)
-{
-    return soa_espnow_subscribe(own_node, SOA_NODE_ANY, type, expect_id,
-                                max_size, callback);
-}
-
 int8_t soa_espnow_request_send(uint8_t src_node, uint8_t des_node,
                                uint16_t service_id, uint8_t* serialed_data,
                                size_t data_len, uint64_t tx_deadline_usec)
@@ -850,18 +850,6 @@ int8_t soa_espnow_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType
     return SOA_NOT_OK;
 }
 
-int8_t soa_espnow_subscribe_broadcast(uint8_t own_node, Soa_MessageType type,
-                                      uint16_t expect_id, uint16_t max_size,
-                                      message_service_callback callback)
-{
-    (void)own_node;
-    (void)type;
-    (void)expect_id;
-    (void)max_size;
-    (void)callback;
-    return SOA_NOT_OK;
-}
-
 int8_t soa_espnow_request_send(uint8_t src_node, uint8_t des_node,
                                uint16_t service_id, uint8_t* serialed_data,
                                size_t data_len, uint64_t tx_deadline_usec)
@@ -894,3 +882,9 @@ uint8_t soa_espnow_get_instance_count(void)
 }
 
 #endif /* CONFIG_SOA_ESPNOW_ENABLE */
+
+int8_t soa_espnow_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
+                                      message_service_callback callback)
+{
+    return soa_espnow_subscribe(own_node, SOA_NODE_ANY, SoaBroadcast, object_id, max_size, callback);
+}

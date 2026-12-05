@@ -47,9 +47,10 @@
 #define SOA_DIAGNOSTIC_NODE_ID_MIN  64U
 
 /* ---- Per-instance constants ---- */
-#define SOC_CYCLE_5MS               0x01U
+#define TX_RETRY_EVENT              0x01U
 #define TX_CONFIRM_EVENT            0x02U
 #define RX_NOTIFICATION             0x04U
+#define TX_QUEUED_EVENT             0x08U
 
 #define MAX_MSG_SERVICES_PER_INST   20U
 #define MAX_SUBSCRIPTIONS_PER_INST  16U
@@ -59,12 +60,17 @@
 typedef struct
 {
     uint8_t             src_node;
-    uint8_t             des_node;
     uint16_t            port_id;
     Soa_MessageType     type;
     message_service_callback callback;
     soa_can_receive_callback callback_with_source;
 } can_message_service_t;
+
+typedef struct
+{
+    struct CanardRxSubscription subscription;
+    enum CanardTransferKind kind;
+} SoaCanRxPort;
 
 typedef struct
 {
@@ -105,8 +111,9 @@ typedef struct
     SoaTxTracking               tracking;
     SoaTxCompletion             completion;
 
-    uint8_t                     sub_index;
-    struct CanardRxSubscription  subs[MAX_SUBSCRIPTIONS_PER_INST];
+    uint8_t                     rx_port_count;
+    uint8_t                     service_count;
+    SoaCanRxPort                 rx_ports[MAX_SUBSCRIPTIONS_PER_INST];
     can_message_service_t        services[MAX_MSG_SERVICES_PER_INST];
 } Soa_CanInstance;
 
@@ -185,18 +192,15 @@ static void memory_deallocate(void* const user_reference,
 static const can_message_service_t* find_subscription(const Soa_CanInstance* ci, uint8_t node_id,
                                                        uint16_t port_id, Soa_MessageType type)
 {
-    for (size_t i = 0; i < MAX_MSG_SERVICES_PER_INST; i++)
+    const can_message_service_t* wildcard = NULL;
+    for (size_t i = 0; i < ci->service_count; ++i)
     {
-        if ((ci->services[i].callback != NULL || ci->services[i].callback_with_source != NULL) &&
-            (ci->services[i].src_node == node_id ||
-             ci->services[i].src_node == SOA_NODE_ANY) &&
-            (ci->services[i].port_id == port_id) &&
-            (ci->services[i].type == type))
-        {
-            return &ci->services[i];
-        }
+        const can_message_service_t* service = &ci->services[i];
+        if (service->port_id != port_id || service->type != type) continue;
+        if (service->src_node == node_id) return service;
+        if (service->src_node == SOA_NODE_ANY) wildcard = service;
     }
-    return NULL;
+    return wildcard;
 }
 
 /* ---- Ring buffer helpers ---- */
@@ -396,7 +400,7 @@ static void inst_tx_flush(Soa_CanInstance* ci)
             : can_send(&frame);
         if (err != ESP_OK)
         {
-            break;  /* 发送槽位/队列暂时用满, 5 ms 后由周期定时器再试 */
+            break;  /* 发送槽位/队列暂时用满，等待下次发送唤醒。 */
         }
         canardTxFree(&ci->tx_queue, &ci->canard,
                      canardTxPop(&ci->tx_queue, ti));
@@ -444,10 +448,9 @@ static void soa_can_task_function(void* p)
     for (;;)
     {
         uint32_t events = 0;
-        /* Block until notified by the RX feed or the 5 ms cyclic timer. */
         xTaskNotifyWait(0, 0xFFFFFFFF, &events, portMAX_DELAY);
 
-        if ((events & SOC_CYCLE_5MS) || (events & TX_CONFIRM_EVENT))
+        if (events & (TX_QUEUED_EVENT | TX_CONFIRM_EVENT | TX_RETRY_EVENT))
         {
             flush_all_tx((events & TX_CONFIRM_EVENT) != 0);
         }
@@ -473,7 +476,7 @@ static void soa_can_cyclic_timer_cb(TimerHandle_t xTimer)
     (void)xTimer;
     if (soa_can_task_handle)
     {
-        xTaskNotify(soa_can_task_handle, SOC_CYCLE_5MS, eSetBits);
+        xTaskNotify(soa_can_task_handle, TX_RETRY_EVENT, eSetBits);
     }
 }
 
@@ -495,7 +498,8 @@ void soa_can_init(void)
     {
         Soa_CanInstance* ci = &can_inst[i];
         ci->active          = 0;
-        ci->sub_index       = 0;
+        ci->rx_port_count   = 0;
+        ci->service_count   = 0;
         ci->msg_transfer_id = 0;
         ci->req_transfer_id = 0;
         ci->rsp_transfer_id = 0;
@@ -506,10 +510,6 @@ void soa_can_init(void)
         ci->canard.node_id = CANARD_NODE_ID_UNSET;
         ci->tx_queue = canardTxInit(100, CANARD_MTU_CAN_CLASSIC, memory);
 
-        for (size_t s = 0; s < MAX_MSG_SERVICES_PER_INST; s++)
-        {
-            ci->services[s] = (can_message_service_t){0};
-        }
     }
 
     soa_can_timer_handle = xTimerCreateStatic("soa_can_t", pdMS_TO_TICKS(10), pdTRUE, NULL,
@@ -564,19 +564,16 @@ int8_t soa_can_remove(uint8_t node_id)
     portEXIT_CRITICAL(&soa_can_completion_lock);
     ci->tracking = (SoaTxTracking){0};
 
-    for (size_t i = 0; i < MAX_MSG_SERVICES_PER_INST; ++i)
+    for (size_t i = 0; i < ci->rx_port_count; ++i)
     {
-        can_message_service_t* service = &ci->services[i];
-        if (service->callback != NULL || service->callback_with_source != NULL)
-        {
-            canardRxUnsubscribe(&ci->canard, (enum CanardTransferKind)service->type, service->port_id);
-            *service = (can_message_service_t){0};
-        }
+        const SoaCanRxPort* port = &ci->rx_ports[i];
+        canardRxUnsubscribe(&ci->canard, port->kind, port->subscription.port_id);
     }
     struct CanardTxQueueItem* item;
     while ((item = canardTxPeek(&ci->tx_queue)) != NULL)
         canardTxFree(&ci->tx_queue, &ci->canard, canardTxPop(&ci->tx_queue, item));
-    ci->sub_index = 0;
+    ci->rx_port_count = 0;
+    ci->service_count = 0;
     ci->canard.node_id = CANARD_NODE_ID_UNSET;
     ci->msg_transfer_id = ci->req_transfer_id = ci->rsp_transfer_id = 0;
     ci->msg_expire = ci->req_expire = ci->rsp_expire = 0;
@@ -586,6 +583,14 @@ int8_t soa_can_remove(uint8_t node_id)
 }
 
 static SoaTxStream* find_tx_stream(uint8_t source, uint8_t destination, uint16_t port_id);
+
+static int8_t notify_if_tx_queued(int32_t frames)
+{
+    if (frames <= 0) return SOA_NOT_OK;
+    if (soa_can_task_handle != NULL)
+        xTaskNotify(soa_can_task_handle, TX_QUEUED_EVENT, eSetBits);
+    return SOA_OK;
+}
 
 static int8_t publish(uint8_t src_node, uint16_t object_id, const uint8_t* data, size_t length,
                       uint64_t deadline, soa_can_sent_callback callback, uint32_t token)
@@ -622,7 +627,7 @@ static int8_t publish(uint8_t src_node, uint16_t object_id, const uint8_t* data,
         });
     }
     xSemaphoreGiveRecursive(soa_can_lock);
-    return (result > 0) ? SOA_OK : SOA_NOT_OK;
+    return notify_if_tx_queued(result);
 }
 
 int8_t soa_can_publish(uint8_t src_node, uint16_t object_id, uint8_t* serialed_data,
@@ -639,37 +644,59 @@ int8_t soa_can_publish_tracked(uint8_t src_node, uint16_t object_id, const uint8
     return publish(src_node, object_id, data, length, tx_deadline_usec, callback, token);
 }
 
+static int8_t register_subscription(Soa_CanInstance* ci, can_message_service_t service, uint16_t max_size)
+{
+    const can_message_service_t* existing = find_subscription(ci, service.src_node, service.port_id, service.type);
+    const bool duplicate = existing != NULL && existing->src_node == service.src_node;
+    if (duplicate && (existing->callback != service.callback ||
+                      existing->callback_with_source != service.callback_with_source))
+        return SOA_NOT_OK;
+    if (!duplicate && ci->service_count >= MAX_MSG_SERVICES_PER_INST)
+        return SOA_NOT_OK;
+
+    const enum CanardTransferKind kind = (enum CanardTransferKind)service.type;
+    struct CanardRxSubscription* subscription = NULL;
+    const int8_t found = canardRxGetSubscription(&ci->canard, kind, service.port_id, &subscription);
+    if (found < 0) return SOA_NOT_OK;
+    if (found > 0)
+    {
+        /* Sources on the same local port share the reassembly extent. */
+        if (subscription->extent != max_size) return SOA_NOT_OK;
+    }
+    else
+    {
+        if (ci->rx_port_count >= MAX_SUBSCRIPTIONS_PER_INST) return SOA_NOT_OK;
+        /* A diagnostic exchange may deliver separate responses under the same transfer-ID. */
+        const uint64_t tid_timeout_us = service.type == SoaResponse &&
+            ci->canard.node_id >= SOA_DIAGNOSTIC_NODE_ID_MIN ? 0 : SOA_CAN_TID_TIMEOUT_USEC_;
+        SoaCanRxPort* port = &ci->rx_ports[ci->rx_port_count];
+        if (canardRxSubscribe(&ci->canard, kind, service.port_id, max_size, tid_timeout_us,
+                              &port->subscription) < 0)
+            return SOA_NOT_OK;
+        port->kind = kind;
+        ++ci->rx_port_count;
+    }
+    if (!duplicate) ci->services[ci->service_count++] = service;
+    return SOA_OK;
+}
+
 static int8_t subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
                         uint16_t expect_id, uint16_t max_size, message_service_callback callback,
                         soa_can_receive_callback callback_with_source)
 {
     if (soa_can_lock == NULL || (callback == NULL && callback_with_source == NULL)) return SOA_NOT_OK;
+    const can_message_service_t service = {
+        .src_node = from_node,
+        .port_id = expect_id,
+        .type = type,
+        .callback = callback,
+        .callback_with_source = callback_with_source,
+    };
     xSemaphoreTakeRecursive(soa_can_lock, portMAX_DELAY);
     Soa_CanInstance* ci = find_instance_by_node_id(own_node);
-    if (ci == NULL || ci->sub_index >= MAX_SUBSCRIPTIONS_PER_INST)
-    {
-        xSemaphoreGiveRecursive(soa_can_lock);
-        return SOA_NOT_OK;
-    }
-
-    /* A diagnostic exchange may deliver separate responses under the same transfer-ID. */
-    const uint64_t tid_timeout_us = type == SoaResponse && own_node >= SOA_DIAGNOSTIC_NODE_ID_MIN
-        ? 0 : SOA_CAN_TID_TIMEOUT_USEC_;
-    const int8_t result = canardRxSubscribe(&ci->canard, (enum CanardTransferKind)type,
-                                            expect_id, max_size, tid_timeout_us, &ci->subs[ci->sub_index]);
-    if (result >= 0)
-    {
-        ci->services[ci->sub_index++] = (can_message_service_t){
-            .src_node = from_node,
-            .des_node = own_node,
-            .port_id = expect_id,
-            .type = type,
-            .callback = callback,
-            .callback_with_source = callback_with_source,
-        };
-    }
+    const int8_t result = ci != NULL ? register_subscription(ci, service, max_size) : SOA_NOT_OK;
     xSemaphoreGiveRecursive(soa_can_lock);
-    return (result >= 0) ? SOA_OK : SOA_NOT_OK;
+    return result;
 }
 
 int8_t soa_can_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
@@ -684,10 +711,16 @@ int8_t soa_can_subscribe_with_source(uint8_t own_node, uint8_t from_node, Soa_Me
     return subscribe(own_node, from_node, type, expect_id, max_size, NULL, callback);
 }
 
-int8_t soa_can_subscribe_broadcast(uint8_t own_node, Soa_MessageType type,
-                                    uint16_t expect_id, uint16_t max_size, message_service_callback callback)
+int8_t soa_can_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
+                                   message_service_callback callback)
 {
-    return soa_can_subscribe(own_node, SOA_NODE_ANY, type, expect_id, max_size, callback);
+    return soa_can_subscribe(own_node, SOA_NODE_ANY, SoaBroadcast, object_id, max_size, callback);
+}
+
+int8_t soa_can_subscribe_broadcast_with_source(uint8_t own_node, uint16_t object_id, uint16_t max_size,
+                                               soa_can_receive_callback callback)
+{
+    return soa_can_subscribe_with_source(own_node, SOA_NODE_ANY, SoaBroadcast, object_id, max_size, callback);
 }
 
 /* Transport counters are keyed by stream and survive local rebinding. */
@@ -740,7 +773,7 @@ static int8_t request_send(uint8_t src_node, uint8_t des_node, uint16_t service_
         });
     }
     xSemaphoreGiveRecursive(soa_can_lock);
-    return (result > 0) ? SOA_OK : SOA_NOT_OK;
+    return notify_if_tx_queued(result);
 }
 
 int8_t soa_can_request_send(uint8_t src_node, uint8_t des_node, uint16_t service_id,
@@ -784,7 +817,7 @@ int8_t soa_can_response_send(uint8_t src_node, uint8_t des_node,
                                   tx_deadline_usec, &meta, payload,
                                   0, &ci->rsp_expire);
     xSemaphoreGiveRecursive(soa_can_lock);
-    return (result > 0) ? SOA_OK : SOA_NOT_OK;
+    return notify_if_tx_queued(result);
 }
 
 uint8_t soa_can_get_instance_count(void)

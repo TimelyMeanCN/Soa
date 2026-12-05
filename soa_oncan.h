@@ -37,19 +37,22 @@ int8_t soa_can_publish(uint8_t src_node, uint16_t object_id,
                        uint64_t tx_deadline_usec);
 #endif
 /**
- * @brief Subscribe to a message/service on CAN.
+ * @brief Subscribe to a message/service on CAN. Sources on the same local port share max_size.
+ *        An identical registration is idempotent. An explicit sender takes precedence over a wildcard.
  */
 int8_t soa_can_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
                             uint16_t expect_id, uint16_t max_size, message_service_callback callback);
 
-int8_t soa_can_subscribe_broadcast(uint8_t own_node, Soa_MessageType type,
-                                    uint16_t expect_id, uint16_t max_size, message_service_callback callback);
+int8_t soa_can_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
+                                   message_service_callback callback);
 
 /** Receive the source node and timestamp of a reassembled transfer. */
 typedef void (*soa_can_receive_callback)(uint8_t source, const uint8_t* data, size_t length,
                                         uint64_t received_at);
 int8_t soa_can_subscribe_with_source(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
                                      uint16_t expect_id, uint16_t max_size, soa_can_receive_callback callback);
+int8_t soa_can_subscribe_broadcast_with_source(uint8_t own_node, uint16_t object_id, uint16_t max_size,
+                                               soa_can_receive_callback callback);
 
 /**
  * @brief Send a service request on CAN.

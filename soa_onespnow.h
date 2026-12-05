@@ -98,8 +98,7 @@ int8_t soa_espnow_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType
                             uint16_t expect_id, uint16_t max_size,
                             message_service_callback callback);
 
-int8_t soa_espnow_subscribe_broadcast(uint8_t own_node, Soa_MessageType type,
-                                      uint16_t expect_id, uint16_t max_size,
+int8_t soa_espnow_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
                                       message_service_callback callback);
 
 /**
