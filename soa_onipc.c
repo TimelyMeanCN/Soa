@@ -5,6 +5,16 @@
 #include "esp_timer.h"
 #include <string.h>
 
+const Soa_TransportDriver soa_ipc_driver = {
+    .path = SOA_PATH_IPC,
+    .node_type = SOA_NODE_IPC,
+    .init = soa_ipc_init,
+    .create_node = soa_ipc_create,
+    .publish = soa_ipc_publish,
+    .subscribe = soa_ipc_subscribe_with_info,
+    .request_send = soa_ipc_request_send,
+    .response_send = soa_ipc_response_send,
+};
 #define MAX_IPC_SUBSCRIPTIONS_PER_INST  16U
 #define MAX_IPC_SERVICES_PER_INST       20U
 #define IPC_MSG_MAX_PAYLOAD             32U

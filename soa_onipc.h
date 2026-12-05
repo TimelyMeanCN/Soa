@@ -7,6 +7,8 @@
 extern "C" {
 #endif
 
+extern const Soa_TransportDriver soa_ipc_driver;
+
 #define SOA_IPC_MAX_INSTANCES   4U
 
 void soa_ipc_init(void);

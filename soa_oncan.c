@@ -20,6 +20,17 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 
+const Soa_TransportDriver soa_can_driver = {
+    .path = SOA_PATH_CAN,
+    .node_type = SOA_NODE_CAN,
+    .init = soa_can_init,
+    .create_node = soa_can_create,
+    .publish = soa_can_publish,
+    .subscribe = soa_can_subscribe_with_info,
+    .request_send = soa_can_request_send,
+    .response_send = soa_can_response_send,
+};
+
 #define TAG "SoaCan"
 
 /*

@@ -7,6 +7,8 @@
 extern "C" {
 #endif
 
+extern const Soa_TransportDriver soa_uart_driver;
+
 /* Maximum number of UART transport instances (logical nodes on the same UART) */
 #define SOA_UART_MAX_INSTANCES  4U
 

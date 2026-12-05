@@ -1,34 +1,19 @@
 #include "soa.h"
 #include "soa_router.h"
-#include "soa_oncan.h"
-#include "soa_onipc.h"
-#include "soa_onuart.h"
-#include "soa_onespnow.h"
 
 void soa_init(void)
 {
-    /* initialize router (which initializes all transports) */
     soa_router_init();
+}
+
+int8_t soa_register_driver(const Soa_TransportDriver* driver)
+{
+    return soa_router_register_driver(driver);
 }
 
 void soa_create_node(uint8_t node_id, Soa_NodeType node_type)
 {
-    if (node_type == SOA_NODE_CAN)
-    {
-        soa_can_create(node_id);
-    }
-    else if (node_type == SOA_NODE_IPC)
-    {
-        soa_ipc_create(node_id);
-    }
-    else if (node_type == SOA_NODE_UART)
-    {
-        soa_uart_create(node_id);
-    }
-    else if (node_type == SOA_NODE_ESPNOW)
-    {
-        soa_espnow_create(node_id);
-    }
+    soa_router_create_node(node_id, node_type);
 }
 
 void soa_create_route_path(uint8_t node_id1, uint8_t node_id2,

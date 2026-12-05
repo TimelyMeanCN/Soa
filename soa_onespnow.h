@@ -7,6 +7,8 @@
 extern "C" {
 #endif
 
+extern const Soa_TransportDriver soa_espnow_driver;
+
 /* 同一块板子上最多几个逻辑节点挂在 ESP-NOW 上 (与 onipc/onuart 保持一致) */
 #define SOA_ESPNOW_MAX_INSTANCES     4U
 /* node_id -> MAC 映射表大小 (不含广播地址) */

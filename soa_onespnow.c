@@ -30,6 +30,17 @@
  */
 #include "soa_onespnow.h"
 
+const Soa_TransportDriver soa_espnow_driver = {
+    .path = SOA_PATH_ESPNOW,
+    .node_type = SOA_NODE_ESPNOW,
+    .init = soa_espnow_init,
+    .create_node = soa_espnow_create,
+    .publish = soa_espnow_publish,
+    .subscribe = soa_espnow_subscribe_with_info,
+    .request_send = soa_espnow_request_send,
+    .response_send = soa_espnow_response_send,
+};
+
 #if defined(CONFIG_SOA_ESPNOW_ENABLE) && CONFIG_SOA_ESPNOW_ENABLE
 
 #include <stdbool.h>
@@ -358,7 +369,7 @@ static bool espnow_add_broadcast_peer(void)
  * @brief WiFi 是否已经 start。
  *
  * ⚠️ esp_now_init() 在 WiFi 未启动时**不是返回错误, 而是空指针 panic**
- *    (实测 IDF 6.1: soa_router_init() 在开机早期调 soa_espnow_init() →
+ *    (实测 IDF 6.1: 启动时注册 ESP-NOW 驱动会调用 soa_espnow_init() →
  *     LoadProhibited @ esp_now_init)。所以每次初始化前都用这个不会崩的接口探测。
  *    esp_wifi_get_channel() 在未 init / 未 start 时只是返回错误码。
  */

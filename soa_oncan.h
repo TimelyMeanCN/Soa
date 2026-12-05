@@ -7,6 +7,8 @@
 extern "C" {
 #endif
 
+extern const Soa_TransportDriver soa_can_driver;
+
 /* Maximum number of local SOA nodes sharing the CAN bus. */
 #ifndef SOA_CAN_MAX_INSTANCES
 #define SOA_CAN_MAX_INSTANCES   1U

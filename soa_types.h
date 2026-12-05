@@ -42,6 +42,14 @@ typedef enum {
     SOA_PATH_UNKNOWN = 0xFF,
 } Soa_PathType;
 
+typedef enum {
+    SOA_NODE_CAN     = 0,
+    SOA_NODE_IPC     = 1,
+    SOA_NODE_UART    = 2,
+    SOA_NODE_ESPNOW  = 3,
+    SOA_NODE_UNKNOWN = 0xFF,
+} Soa_NodeType;
+
 typedef struct {
     uint64_t received_at_us;  /**< Local monotonic ingress time, taken from the last frame on CAN. */
     Soa_PathType path;
@@ -54,5 +62,22 @@ typedef struct {
 typedef void (*message_service_callback)(const uint8_t* data, size_t data_len);
 /** Both data and info are borrowed for the duration of the callback. */
 typedef void (*soa_receive_callback)(const uint8_t* data, size_t data_len, const soa_rx_info_t* info);
+
+typedef int8_t (*soa_driver_service_send)(uint8_t source_node, uint8_t destination_node,
+                                         uint16_t service_id, uint8_t* data, size_t length,
+                                         uint64_t deadline_us);
+
+typedef struct Soa_TransportDriver {
+    Soa_PathType path;
+    Soa_NodeType node_type;
+    void (*init)(void);
+    int8_t (*create_node)(uint8_t node_id);
+    int8_t (*publish)(uint8_t source_node, uint16_t object_id, uint8_t* data, size_t length,
+                      uint64_t deadline_us);
+    int8_t (*subscribe)(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                        uint16_t port_id, uint16_t max_size, soa_receive_callback callback);
+    soa_driver_service_send request_send;
+    soa_driver_service_send response_send;
+} Soa_TransportDriver;
 
 #endif /* _SOA_TYPES_H_ */

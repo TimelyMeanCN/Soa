@@ -2,16 +2,23 @@
 #define _SOA_H_
 
 #include "soa_types.h"
-#include "soa_router.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /**
- * @brief Initialize SOA framework (router, all transports, default routes).
+ * @brief Initialize SOA during startup, before configuring transports and routes.
  */
 void soa_init(void);
+
+/**
+ * Register a static transport driver in task context. Path and node type must be unique.
+ * The descriptor must remain immutable for the lifetime of SOA. Operations may be NULL.
+ * Registration makes the driver available after its optional init returns.
+ * Registering the same ready driver again returns SOA_OK without reinitializing it.
+ */
+int8_t soa_register_driver(const Soa_TransportDriver* driver);
 
 void soa_create_node(uint8_t node_id, Soa_NodeType node_type);
 /**
