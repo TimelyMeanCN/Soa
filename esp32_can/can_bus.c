@@ -55,6 +55,9 @@ typedef struct
     twai_frame_t frame;                      /* 驱动会长期持有这个指针, 必须是静态存储 */
     uint8_t      buf[TWAI_FRAME_MAX_LEN];    /* 数据也必须是静态存储 */
     volatile bool in_use;
+    can_tx_done_handler_t done;
+    void *context;
+    uint32_t token;
 } can_tx_slot_t;
 
 static can_tx_slot_t s_tx[CAN_TX_SLOTS];
@@ -168,9 +171,13 @@ static bool can_on_tx_done(twai_node_handle_t handle,
     for (int i = 0; i < CAN_TX_SLOTS; i++) {
         if (edata->done_tx_frame == &s_tx[i].frame) {
             portENTER_CRITICAL_ISR(&s_tx_lock);
+            const can_tx_done_handler_t done = s_tx[i].done;
+            void *context = s_tx[i].context;
+            const uint32_t token = s_tx[i].token;
+            s_tx[i].done = NULL;
             s_tx[i].in_use = false;
             portEXIT_CRITICAL_ISR(&s_tx_lock);
-            break;
+            return done != NULL && done(context, token, edata->is_tx_success);
         }
     }
     return false;
@@ -392,6 +399,12 @@ fail:
 
 esp_err_t can_send(const can_frame_t *frame)
 {
+    return can_send_with_callback(frame, NULL, NULL, 0);
+}
+
+esp_err_t can_send_with_callback(const can_frame_t *frame, can_tx_done_handler_t done,
+                                 void *context, uint32_t token)
+{
     if (!s_started || s_node == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -405,6 +418,9 @@ esp_err_t can_send(const can_frame_t *frame)
     for (int i = 0; i < CAN_TX_SLOTS; i++) {
         if (!s_tx[i].in_use) {
             s_tx[i].in_use = true;
+            s_tx[i].done = done;
+            s_tx[i].context = context;
+            s_tx[i].token = token;
             slot = &s_tx[i];
             break;
         }
@@ -435,6 +451,7 @@ esp_err_t can_send(const can_frame_t *frame)
     const esp_err_t err = twai_node_transmit(s_node, &slot->frame, CAN_TX_TIMEOUT_MS);
     if (err != ESP_OK) {
         portENTER_CRITICAL(&s_tx_lock);
+        slot->done = NULL;
         slot->in_use = false;
         portEXIT_CRITICAL(&s_tx_lock);
     }

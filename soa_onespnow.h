@@ -7,6 +7,8 @@
 extern "C" {
 #endif
 
+extern const Soa_TransportDriver soa_espnow_driver;
+
 /* 同一块板子上最多几个逻辑节点挂在 ESP-NOW 上 (与 onipc/onuart 保持一致) */
 #define SOA_ESPNOW_MAX_INSTANCES     4U
 /* node_id -> MAC 映射表大小 (不含广播地址) */
@@ -98,9 +100,10 @@ int8_t soa_espnow_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType
                             uint16_t expect_id, uint16_t max_size,
                             message_service_callback callback);
 
-int8_t soa_espnow_subscribe_broadcast(uint8_t own_node, Soa_MessageType type,
-                                      uint16_t expect_id, uint16_t max_size,
+int8_t soa_espnow_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
                                       message_service_callback callback);
+int8_t soa_espnow_subscribe_with_info(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                                     uint16_t port_id, uint16_t max_size, soa_receive_callback callback);
 
 /**
  * @brief 发送服务请求 (单播; 没有 peer 映射时回退广播)。

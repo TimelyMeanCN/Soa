@@ -12,42 +12,20 @@ extern "C" {
 #define SOA_MAX_ROUTES  16
 #define SOA_MAX_NODES   8
 
-typedef enum {
-    SOA_NODE_CAN     = 0,
-    SOA_NODE_IPC     = 1,
-    SOA_NODE_UART    = 2,
-    SOA_NODE_ESPNOW  = 3,
-    SOA_NODE_UNKNOWN = 0xFF,
-} Soa_NodeType;
-
-typedef enum {
-    SOA_PATH_CAN     = 0,
-    SOA_PATH_IPC     = 1,
-    SOA_PATH_UART    = 2,
-    SOA_PATH_ESPNOW  = 3,
-    SOA_PATH_UNKNOWN = 0xFF,
-} Soa_PathType;
-
-/**
- * @brief Initialize the router (and all transport layers).
- */
+/** Reset the node-pair route table during startup. */
 void soa_router_init(void);
 
-#if 1
-/**
- * @brief Publish via the transport determined by source node's route.
- */
+int8_t soa_router_register_driver(const Soa_TransportDriver* driver);
+
+int8_t soa_router_create_node(uint8_t node_id, Soa_NodeType node_type);
+
+/** Publish through each registered driver with a publish operation. */
 int8_t soa_router_publish(uint8_t source_node, uint16_t object_id,
                           uint8_t* serialed_data, size_t data_len);
-#endif
 
-/**
- * @brief Subscribe on the transport determined by (own_node, from_node) route.
- */
+/** Subscribe on a node-pair route, or across transports for SOA_NODE_ANY. */
 int8_t soa_router_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
-                            uint16_t expect_id, uint16_t max_size, message_service_callback callback);
-
-int8_t soa_router_subscribe_broadcast(uint8_t own_node, Soa_MessageType type, uint16_t expect_id, uint16_t max_size, message_service_callback callback);
+                            uint16_t port_id, uint16_t max_size, soa_receive_callback callback);
 /**
  * @brief Send a request via the transport determined by (src, des) route.
  */

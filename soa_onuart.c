@@ -6,12 +6,22 @@
  *
  * 本板 (AI 音箱) 与中央 ECU 之间**只走 CAN** (见 main/soa/hui.h 与
  * main/soa/port/can_bus.h)，所以 UART 传输层当前不需要实现。
- * soa_router_init() 仍会照常调用 soa_uart_init()，这里保持空实现即可。
+ * 注册 UART 驱动时会调用 soa_uart_init()。
  *
  * 若将来真的要用 UART (旧方案: 帧协议 SOF 0xA5 0x5A + CRC8/MAXIM，
  * 见 06_TIO)，再在 ESP-IDF UART 驱动上补这套帧协议。
  */
 #include "soa_onuart.h"
+
+const Soa_TransportDriver soa_uart_driver = {
+    .path = SOA_PATH_UART,
+    .node_type = SOA_NODE_UART,
+    .init = soa_uart_init,
+    .create_node = soa_uart_create,
+    .publish = soa_uart_publish,
+    .request_send = soa_uart_request_send,
+    .response_send = soa_uart_response_send,
+};
 
 void soa_uart_init(void)
 {
@@ -42,13 +52,10 @@ int8_t soa_uart_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType t
     return SOA_NOT_OK;
 }
 
-int8_t soa_uart_subscribe_broadcast(uint8_t own_node, Soa_MessageType type,
-                                    uint16_t expect_id, uint16_t max_size,
+int8_t soa_uart_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
                                     message_service_callback callback)
 {
-    (void)own_node; (void)type; (void)expect_id;
-    (void)max_size; (void)callback;
-    return SOA_NOT_OK;
+    return soa_uart_subscribe(own_node, SOA_NODE_ANY, SoaBroadcast, object_id, max_size, callback);
 }
 
 int8_t soa_uart_request_send(uint8_t src_node, uint8_t des_node,

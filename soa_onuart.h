@@ -7,6 +7,8 @@
 extern "C" {
 #endif
 
+extern const Soa_TransportDriver soa_uart_driver;
+
 /* Maximum number of UART transport instances (logical nodes on the same UART) */
 #define SOA_UART_MAX_INSTANCES  4U
 
@@ -49,7 +51,7 @@ int8_t soa_uart_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType t
                           uint16_t expect_id, uint16_t max_size,
                           message_service_callback callback);
 
-int8_t soa_uart_subscribe_broadcast(uint8_t own_node, Soa_MessageType type, uint16_t expect_id, uint16_t max_size,
+int8_t soa_uart_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
                                     message_service_callback callback);
 
 /**

@@ -2,16 +2,23 @@
 #define _SOA_H_
 
 #include "soa_types.h"
-#include "soa_router.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /**
- * @brief Initialize SOA framework (router, all transports, default routes).
+ * @brief Initialize SOA during startup, before configuring transports and routes.
  */
 void soa_init(void);
+
+/**
+ * Register a static transport driver in task context. Path and node type must be unique.
+ * The descriptor must remain immutable for the lifetime of SOA. Operations may be NULL.
+ * Registration makes the driver available after its optional init returns.
+ * Registering the same ready driver again returns SOA_OK without reinitializing it.
+ */
+int8_t soa_register_driver(const Soa_TransportDriver* driver);
 
 void soa_create_node(uint8_t node_id, Soa_NodeType node_type);
 /**
@@ -32,13 +39,17 @@ int8_t soa_publish(uint8_t source_node, uint16_t object_id,
                    uint8_t* serialed_data, size_t data_len);
 #endif
 
-/**
- * @brief Subscribe to messages from from_node on the transport associated with own_node.
- */
+/** Subscribe on the node-pair route, or on the registered transports for SOA_NODE_ANY. */
 int8_t soa_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
-                     uint16_t expect_id, uint16_t max_size, message_service_callback callback);
+                     uint16_t port_id, uint16_t max_size, soa_receive_callback callback);
 
-int8_t soa_subscribe_broadcast(uint8_t own_node, Soa_MessageType type, uint16_t expect_id, uint16_t max_size, message_service_callback callback);
+/** Subscribe to a broadcast object, regardless of publisher. */
+int8_t soa_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
+                               soa_receive_callback callback);
+
+/** Subscribe to unicast replies for a service addressed to own_node, from any peer. */
+int8_t soa_subscribe_response_from_any(uint8_t own_node, uint16_t service_id, uint16_t max_size,
+                                       soa_receive_callback callback);
 /**
  * @brief Send a service request from src_node to des_node.
  */
