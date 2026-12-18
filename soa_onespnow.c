@@ -29,6 +29,7 @@
  *   第一次用到传输层时尝试初始化, 失败按需重试 (日志只在状态变化时打印一次)。
  */
 #include "soa_onespnow.h"
+#include "sdkconfig.h"
 
 const Soa_TransportDriver soa_espnow_driver = {
     .path = SOA_PATH_ESPNOW,
@@ -41,13 +42,14 @@ const Soa_TransportDriver soa_espnow_driver = {
     .response_send = soa_espnow_response_send,
 };
 
-#if defined(CONFIG_SOA_ESPNOW_ENABLE) && CONFIG_SOA_ESPNOW_ENABLE
+#if CONFIG_SOA_ESPNOW_ENABLED
 
 #include <stdbool.h>
 #include <string.h>
 
 #include "esp_err.h"
 #include "esp_event.h"
+#include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_now.h"
@@ -270,10 +272,16 @@ static void espnow_recv_cb(const esp_now_recv_info_t* info,
     }
 }
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
 static void espnow_send_cb(const esp_now_send_info_t* tx_info,
                            esp_now_send_status_t status)
 {
     (void)tx_info;
+#else
+static void espnow_send_cb(const uint8_t* mac_addr, esp_now_send_status_t status)
+{
+    (void)mac_addr;
+#endif
     if (status != ESP_NOW_SEND_SUCCESS)
     {
         /* 广播没有 ACK, 失败在这里是常态, 只留 debug 级日志 */
@@ -816,10 +824,10 @@ uint8_t soa_espnow_get_instance_count(void)
     return cnt;
 }
 
-#else /* !CONFIG_SOA_ESPNOW_ENABLE */
+#else /* !CONFIG_SOA_ESPNOW_ENABLED */
 
 /*
- * 没开 CONFIG_SOA_ESPNOW_ENABLE 时提供空实现, 让 soa_router.c 可以无条件调用,
+ * 没开 CONFIG_SOA_ESPNOW_ENABLED 时提供空实现,
  * 不必在每个调用点加 #if —— 和 soa_onuart.c 的处理方式一致。
  * 这样也能避免在“没有 WiFi 的板子”上把 esp_now 链接进固件。
  */
@@ -871,7 +879,7 @@ int8_t soa_espnow_is_ready(void)
 
 int8_t soa_espnow_wifi_start_sta(void)
 {
-    /* 传输层没编进来 (CONFIG_SOA_ESPNOW_ENABLE=n), 不要替调用方启动 WiFi */
+    /* 传输层没编进来 (CONFIG_SOA_ESPNOW_ENABLED=n), 不要替调用方启动 WiFi */
     return SOA_NOT_OK;
 }
 
@@ -931,7 +939,7 @@ uint8_t soa_espnow_get_instance_count(void)
     return 0;
 }
 
-#endif /* CONFIG_SOA_ESPNOW_ENABLE */
+#endif /* CONFIG_SOA_ESPNOW_ENABLED */
 
 int8_t soa_espnow_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
                                       message_service_callback callback)

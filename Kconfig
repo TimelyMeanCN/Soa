@@ -1,0 +1,11 @@
+menu "MIO SOA transport"
+
+config SOA_ESPNOW_ENABLED
+    bool "Build the optional ESP-NOW transport"
+    depends on ESP_WIFI_ENABLED
+    default n
+    help
+        Include the ESP-NOW transport in the SOA component for board integration.
+        Driver registration and Wi-Fi startup are controlled by board code.
+
+endmenu

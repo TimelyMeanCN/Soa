@@ -15,8 +15,9 @@ const Soa_TransportDriver soa_ipc_driver = {
     .request_send = soa_ipc_request_send,
     .response_send = soa_ipc_response_send,
 };
-#define MAX_IPC_SUBSCRIPTIONS_PER_INST  16U
-#define MAX_IPC_SERVICES_PER_INST       20U
+/* 主机 IPC 实例需要同时持有 BCM/DISPLAY/BMS 的请求、回复与通知订阅。 */
+#define MAX_IPC_SUBSCRIPTIONS_PER_INST  40U
+#define MAX_IPC_SERVICES_PER_INST       40U
 #define IPC_MSG_MAX_PAYLOAD             32U
 #define IPC_QUEUE_DEPTH                 16U
 /* ⚠️ 这个栈要跑**所有 IPC 节点的接收回调** —— subscribe 注册的回调是在传输任务里

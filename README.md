@@ -1,5 +1,13 @@
 # SOA 详细设计与 API 使用指南
 
+此目录的 SOA 源码来自 [TimelyMeanCN/Soa 的 `sop_esp32` 分支](https://github.com/TimelyMeanCN/Soa/tree/3cf2bc88c10af6d8aaf0358d19370184d1f9176e)。
+
+MIO 使用 ESP-IDF 5.3.2，由 [板级 `can_bus.c`](../hw/can_bus.c) 管理 TWAI 和收发器。CAN 使用 TX GPIO21、RX GPIO20、STB GPIO4（高电平待机）和 500 kbit/s。Central 与 UDS 共享总线，各有一个 SOA 节点。旧版 TWAI 接口仅能确认帧已入发送队列，两个 `*_tracked` 接口在 MIO 上返回 `SOA_NOT_OK`。
+
+板内 IPC 保留 4 个节点。UART 驱动仍为占位。MIO 启动时只注册 CAN、IPC 和 UART。`CONFIG_SOA_ESPNOW_ENABLED` 默认关闭，仅控制 ESP-NOW 源码的编译。`SleepMgr` 由 MIO 维护。
+
+下文的 AIBox 和 TBOX 部分描述上游接入方式。MIO 的驱动注册在 [main.c](../../main/main.c)，本地 UDS 接入在 [diag_soa_can.c](../app/Diag/diag_soa_can.c)。
+
 SOA 为板上的逻辑节点提供发布、订阅和单播服务。业务传入序列化字节，SOA 根据节点、报文类型和端口选择传输。应用负责业务协议、请求与应答的匹配策略以及超时处理。
 
 ## 1. 模块结构
@@ -22,7 +30,7 @@ flowchart TB
 | [soa.h](soa.h)、[soa_types.h](soa_types.h) | 公开发送、订阅、注册接口，定义驱动操作表和接收元数据 |
 | [soa.c](soa.c) | 公共 API 入口，将调用转给路由器 |
 | [soa_router.c](soa_router.c) | 注册驱动、按节点对选路、向多个驱动分发广播和任意来源订阅 |
-| [soa_oncan.c](soa_oncan.c)、[can_bus.c](esp32_can/can_bus.c) | SOA 报文与 CAN 帧转换、队列调度、TWAI 交互 |
+| [soa_oncan.c](soa_oncan.c)、[can_bus.c](../hw/can_bus.c) | SOA 报文与 CAN 帧转换、队列调度、TWAI 交互 |
 | [HUI](../hui.cc)、[RemoteDiagnostics](../../remote_diagnostics.cc) | HUI 使用公共接口，远程诊断使用 CAN 专用接口获取发完时间并管理动态诊断节点 |
 
 ## 2. 节点、路径和端口
@@ -180,9 +188,9 @@ int8_t soa_ipc_example_start(void)
 
 | 路径 | 驱动 | 处理方式与限制 |
 | --- | --- | --- |
-| CAN | `soa_can_driver` | 使用 Classic CAN 29 位扩展帧和 canard 分片重组。每个本地节点最多 16 个底层订阅端口、20 项来源回调。默认 1 个本地节点，AIBox 启用 TBOX Link 和 SOA 时编译为 2 个。 |
+| CAN | `soa_can_driver` | 使用 Classic CAN 29 位扩展帧和 canard 分片重组。MIO 支持 2 个本地节点，每个节点最多 16 个底层订阅端口和 20 项来源回调。 |
 | IPC | `soa_ipc_driver` | 单机 FreeRTOS 队列，最多 4 个本地节点、16 项订阅/节点。队列深度 16，每条报文最大 32 字节。广播交付给本机匹配的其他节点，单播按目标节点投递。 |
-| ESP-NOW | `soa_espnow_driver` | 依赖 `CONFIG_SOA_ESPNOW_ENABLE` 和运行中的 Wi-Fi。最多 4 个本地节点，接收队列深度 8，单帧载荷最大 240 字节。`soa_espnow_add_peer()` 绑定目标节点的 STA MAC，缺少映射时使用无线广播，接收端按帧头目标过滤。 |
+| ESP-NOW | `soa_espnow_driver` | 在 MIO 上依赖 `CONFIG_SOA_ESPNOW_ENABLED` 和运行中的 Wi-Fi。最多 4 个本地节点，接收队列深度 8，单帧载荷最大 240 字节。`soa_espnow_add_peer()` 绑定目标节点的 STA MAC，缺少映射时使用无线广播，接收端按帧头目标过滤。 |
 | UART | `soa_uart_driver` | 当前为占位驱动，收发和创建节点返回 `SOA_NOT_OK`。 |
 
 ### CAN 的收发路径
@@ -196,8 +204,6 @@ sequenceDiagram
     App->>SOA: canard 分片入队并立即唤醒任务
     SOA->>TWAI: 将待发 CAN 帧交给驱动
     TWAI->>ECU: 发送扩展 CAN 帧
-    TWAI-->>SOA: 跟踪报文的末帧发送完成
-    SOA-->>App: 交付发送完成时间
     ECU->>TWAI: 回送扩展 CAN 帧
     TWAI->>SOA: 各帧进入接收队列
     SOA-->>App: 重组后交付完整载荷与接收元数据
@@ -218,8 +224,8 @@ ESP-NOW 使用 9 字节帧头，依次为 magic `53 4E`、版本、报文类型�
 | --- | --- |
 | `soa_can_create(node_id)`、`soa_can_remove(node_id)` | 创建或释放 CAN 本地节点。释放节点时清理该实例的订阅及 SOA 待发送队列。 |
 | `soa_can_subscribe_with_info(own, from, type, port_id, max_size, callback)` | 直接在 CAN 注册接收回调。适用于已明确选择 CAN 的模块。 |
-| `soa_can_request_send_tracked(src, dst, service_id, data, len, deadline_us, callback, token)` | 发送单播请求，跟踪末帧的 TWAI `on_tx_done`。 |
-| `soa_can_publish_tracked(src, object_id, data, len, deadline_us, callback, token)` | 发布广播并跟踪末帧实际发送完成。 |
+| `soa_can_request_send_tracked(src, dst, service_id, data, len, deadline_us, callback, token)` | 上游通过 TWAI `on_tx_done` 跟踪单播末帧。MIO 返回 `SOA_NOT_OK`。 |
+| `soa_can_publish_tracked(src, object_id, data, len, deadline_us, callback, token)` | 上游跟踪广播末帧的发送完成时间。MIO 返回 `SOA_NOT_OK`。 |
 
 跟踪发送的 `deadline_us` 是本机单调时钟上的绝对截止时间，例如 `esp_timer_get_time() + 500000`。`token` 由调用者分配为非零本地标识，同一节点待完成或已取消的操作使用不同值。每个本地 CAN 节点同时只能有一个跟踪发送。`callback(token, sent_at)` 在 SOA 任务交付，`sent_at` 为成功时间戳，`-1` 表示发送失败。`token` 仅用于本地回调匹配。
 

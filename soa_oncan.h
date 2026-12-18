@@ -11,7 +11,7 @@ extern const Soa_TransportDriver soa_can_driver;
 
 /* Maximum number of local SOA nodes sharing the CAN bus. */
 #ifndef SOA_CAN_MAX_INSTANCES
-#define SOA_CAN_MAX_INSTANCES   1U
+#define SOA_CAN_MAX_INSTANCES   2U  /* Central and UDS share the MIO CAN bus. */
 #endif
 
 /**
@@ -70,10 +70,11 @@ int8_t soa_can_request_send(uint8_t src_node, uint8_t des_node,
 
 /** Runs in the SOA task after TX completion of the final frame, or with -1 on failure. */
 typedef void (*soa_can_sent_callback)(uint32_t token, int64_t sent_at);
+/** MIO's legacy TWAI driver has no per-frame TX completion callback. Returns SOA_NOT_OK. */
 int8_t soa_can_publish_tracked(uint8_t src_node, uint16_t object_id, const uint8_t* data,
                                size_t length, uint64_t tx_deadline_usec,
                                soa_can_sent_callback callback, uint32_t token);
-/** The caller supplies a nonzero local token, unique across pending and canceled sends on this node. */
+/** MIO's legacy TWAI driver has no per-frame TX completion callback. Returns SOA_NOT_OK. */
 int8_t soa_can_request_send_tracked(uint8_t src_node, uint8_t des_node, uint16_t service_id,
                                    const uint8_t* data, size_t length, uint64_t tx_deadline_usec,
                                    soa_can_sent_callback callback, uint32_t token);
