@@ -1,9 +1,11 @@
 #include "soa_onipc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "freertos/queue.h"
 #include "esp_timer.h"
 #include <string.h>
+#include <stdbool.h>
 
 const Soa_TransportDriver soa_ipc_driver = {
     .path = SOA_PATH_IPC,
@@ -12,11 +14,11 @@ const Soa_TransportDriver soa_ipc_driver = {
     .create_node = soa_ipc_create,
     .publish = soa_ipc_publish,
     .subscribe = soa_ipc_subscribe_with_info,
+    .unsubscribe = soa_ipc_unsubscribe,
     .request_send = soa_ipc_request_send,
     .response_send = soa_ipc_response_send,
 };
 /* 主机 IPC 实例需要同时持有 BCM/DISPLAY/BMS 的请求、回复与通知订阅。 */
-#define MAX_IPC_SUBSCRIPTIONS_PER_INST  40U
 #define MAX_IPC_SERVICES_PER_INST       40U
 #define IPC_MSG_MAX_PAYLOAD             32U
 #define IPC_QUEUE_DEPTH                 16U
@@ -33,15 +35,8 @@ const Soa_TransportDriver soa_ipc_driver = {
 
 typedef struct
 {
-    uint16_t        port_id;
-    Soa_MessageType type;
-    uint16_t        max_size;
-} ipc_subscription_t;
-
-typedef struct
-{
     uint8_t             src_node;
-    uint8_t             des_node;
+    uint16_t            max_size;
     uint16_t            port_id;
     Soa_MessageType     type;
     message_service_callback callback;
@@ -52,8 +47,6 @@ typedef struct
 {
     uint8_t                 active;
     uint8_t                 node_id;
-    uint8_t                 sub_index;
-    ipc_subscription_t      subs[MAX_IPC_SUBSCRIPTIONS_PER_INST];
     ipc_message_service_t   services[MAX_IPC_SERVICES_PER_INST];
 } Soa_IpcInstance;
 
@@ -71,6 +64,8 @@ typedef struct
 
 static Soa_IpcInstance ipc_inst[SOA_IPC_MAX_INSTANCES];
 static QueueHandle_t   ipc_queue;
+static StaticSemaphore_t ipc_lock_buffer;
+static SemaphoreHandle_t ipc_lock;
 static TaskHandle_t    ipc_task_handle;
 static StaticQueue_t   ipc_queue_cb;
 static uint8_t         ipc_queue_buf[IPC_QUEUE_DEPTH * sizeof(IpcQueueItem)];
@@ -91,34 +86,16 @@ static Soa_IpcInstance* find_instance_by_node_id(uint8_t node_id)
     return NULL;
 }
 
-static const ipc_message_service_t* find_subscription(const Soa_IpcInstance* ci, const IpcQueueItem* item)
+static ipc_message_service_t* find_subscription(Soa_IpcInstance* ci, uint8_t source,
+                                                 Soa_MessageType type, uint16_t port)
 {
-    for (size_t i = 0; i < MAX_IPC_SERVICES_PER_INST; i++)
+    for (size_t i = 0; i < MAX_IPC_SERVICES_PER_INST; ++i)
     {
-        const ipc_message_service_t* service = &ci->services[i];
-        if ((service->callback != NULL || service->callback_with_info != NULL) &&
-            (service->src_node == item->src_node || service->src_node == SOA_NODE_ANY) &&
-            service->port_id == item->port_id && service->type == item->type)
-        {
-            return service;
-        }
+        ipc_message_service_t* s = &ci->services[i];
+        if ((s->callback || s->callback_with_info) && s->src_node == source &&
+            s->type == type && s->port_id == port) return s;
     }
     return NULL;
-}
-
-static int has_subscription(Soa_IpcInstance* ci, uint16_t port_id,
-                            Soa_MessageType type, size_t data_len)
-{
-    for (uint8_t i = 0; i < ci->sub_index; i++)
-    {
-        if (ci->subs[i].port_id == port_id &&
-            ci->subs[i].type    == type &&
-            data_len <= ci->subs[i].max_size)
-        {
-            return 1;
-        }
-    }
-    return 0;
 }
 
 /* ---- Enqueue helper (non-blocking from caller context) ---- */
@@ -149,10 +126,17 @@ static int8_t enqueue_msg(uint8_t src_node, uint8_t des_node,
 
 /* ---- Dispatch: process one dequeued message ---- */
 
-static void deliver(const Soa_IpcInstance* ci, const IpcQueueItem* item)
+static void deliver(Soa_IpcInstance* ci, const IpcQueueItem* item)
 {
-    const ipc_message_service_t* service = find_subscription(ci, item);
-    if (service == NULL) return;
+    /* Serialize delivery with teardown so no callback can outlive its queue. */
+    xSemaphoreTakeRecursive(ipc_lock, portMAX_DELAY);
+    const ipc_message_service_t* service = find_subscription(ci, item->src_node, item->type, item->port_id);
+    if (!service) service = find_subscription(ci, SOA_NODE_ANY, item->type, item->port_id);
+    if (!service || item->data_len > service->max_size)
+    {
+        xSemaphoreGiveRecursive(ipc_lock);
+        return;
+    }
     if (service->callback_with_info != NULL)
     {
         const soa_rx_info_t info = {
@@ -169,6 +153,7 @@ static void deliver(const Soa_IpcInstance* ci, const IpcQueueItem* item)
     {
         service->callback(item->data, item->data_len);
     }
+    xSemaphoreGiveRecursive(ipc_lock);
 }
 
 static void dispatch_broadcast(const IpcQueueItem* item)
@@ -177,9 +162,6 @@ static void dispatch_broadcast(const IpcQueueItem* item)
     {
         Soa_IpcInstance* ci = &ipc_inst[i];
         if (!ci->active || ci->node_id == item->src_node) continue;
-
-        if (!has_subscription(ci, item->port_id, SoaBroadcast, item->data_len))
-            continue;
 
         deliver(ci, item);
     }
@@ -220,6 +202,7 @@ static void soa_ipc_task(void* arg)
 
 void soa_ipc_init(void)
 {
+    ipc_lock = xSemaphoreCreateRecursiveMutexStatic(&ipc_lock_buffer);
     memset(ipc_inst, 0, sizeof(ipc_inst));
 
     ipc_queue = xQueueCreateStatic(IPC_QUEUE_DEPTH, sizeof(IpcQueueItem),
@@ -242,7 +225,6 @@ int8_t soa_ipc_create(uint8_t node_id)
         if (!ipc_inst[i].active)
         {
             ipc_inst[i].node_id   = node_id;
-            ipc_inst[i].sub_index = 0;
             ipc_inst[i].active    = 1;
             return SOA_OK;
         }
@@ -266,32 +248,44 @@ static int8_t subscribe_ipc(uint8_t own_node, uint8_t from_node, Soa_MessageType
                             soa_receive_callback callback_with_info)
 {
     Soa_IpcInstance* ci = find_instance_by_node_id(own_node);
-    if (ci == NULL || (callback == NULL && callback_with_info == NULL)) return SOA_NOT_OK;
-
-    if (ci->sub_index >= MAX_IPC_SUBSCRIPTIONS_PER_INST) return SOA_NOT_OK;
-
-    /* Store subscription filter */
-    ci->subs[ci->sub_index].port_id  = port_id;
-    ci->subs[ci->sub_index].type     = type;
-    ci->subs[ci->sub_index].max_size = max_size;
-
-    /* Store callback in service table */
-    for (size_t i = 0; i < MAX_IPC_SERVICES_PER_INST; i++)
+    if (!ci || (!callback && !callback_with_info)) return SOA_NOT_OK;
+    xSemaphoreTakeRecursive(ipc_lock, portMAX_DELAY);
+    int8_t result = SOA_NOT_OK;
+    ipc_message_service_t* existing = find_subscription(ci, from_node, type, port_id);
+    if (existing)
     {
-        if (ci->services[i].callback == NULL && ci->services[i].callback_with_info == NULL)
+        if (existing->callback == callback && existing->callback_with_info == callback_with_info &&
+            existing->max_size == max_size) result = SOA_OK;
+    }
+    else
+    {
+        for (size_t i = 0; i < MAX_IPC_SERVICES_PER_INST; ++i)
         {
-            ci->services[i].src_node = from_node;
-            ci->services[i].des_node = own_node;
-            ci->services[i].port_id  = port_id;
-            ci->services[i].type     = type;
-            ci->services[i].callback = callback;
-            ci->services[i].callback_with_info = callback_with_info;
+            ipc_message_service_t* s = &ci->services[i];
+            if (s->callback || s->callback_with_info) continue;
+            *s = (ipc_message_service_t){
+                .src_node = from_node, .port_id = port_id, .type = type, .max_size = max_size,
+                .callback = callback, .callback_with_info = callback_with_info,
+            };
+            result = SOA_OK;
             break;
         }
     }
+    xSemaphoreGiveRecursive(ipc_lock);
+    return result;
+}
 
-    ci->sub_index++;
-    return SOA_OK;
+int8_t soa_ipc_unsubscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                           uint16_t port_id, soa_receive_callback callback)
+{
+    Soa_IpcInstance* ci = find_instance_by_node_id(own_node);
+    if (!ci || !callback) return SOA_NOT_OK;
+    xSemaphoreTakeRecursive(ipc_lock, portMAX_DELAY);
+    ipc_message_service_t* s = find_subscription(ci, from_node, type, port_id);
+    const bool match = s && s->callback_with_info == callback;
+    if (match) *s = (ipc_message_service_t){0};
+    xSemaphoreGiveRecursive(ipc_lock);
+    return match ? SOA_OK : SOA_NOT_OK;
 }
 
 int8_t soa_ipc_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,

@@ -36,6 +36,12 @@ int8_t soa_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
     return soa_router_subscribe(own_node, from_node, type, port_id, max_size, callback);
 }
 
+int8_t soa_unsubscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                       uint16_t port_id, soa_receive_callback callback)
+{
+    return soa_router_unsubscribe(own_node, from_node, type, port_id, callback);
+}
+
 int8_t soa_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
                                soa_receive_callback callback)
 {

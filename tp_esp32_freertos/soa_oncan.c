@@ -12,6 +12,7 @@
 
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <string.h>
 
 const Soa_TransportDriver soa_can_driver = {
     .path = SOA_PATH_CAN,
@@ -20,6 +21,7 @@ const Soa_TransportDriver soa_can_driver = {
     .create_node = soa_can_create,
     .publish = soa_can_publish,
     .subscribe = soa_can_subscribe_with_info,
+    .unsubscribe = soa_can_unsubscribe,
     .request_send = soa_can_request_send,
     .response_send = soa_can_response_send,
 };
@@ -73,6 +75,7 @@ typedef struct
 {
     struct CanardRxSubscription subscription;
     enum CanardTransferKind kind;
+    bool used;
 } SoaCanRxPort;
 
 typedef struct
@@ -87,7 +90,6 @@ typedef struct
     uint8_t                     req_transfer_id;
     uint8_t                     rsp_transfer_id;
 
-    uint8_t                     rx_port_count;
     uint8_t                     service_count;
     SoaCanRxPort                 rx_ports[MAX_SUBSCRIPTIONS_PER_INST];
     can_message_service_t        services[MAX_MSG_SERVICES_PER_INST];
@@ -415,7 +417,7 @@ void soa_can_init(void)
     {
         Soa_CanInstance* ci = &can_inst[i];
         ci->active          = 0;
-        ci->rx_port_count   = 0;
+        memset(ci->rx_ports, 0, sizeof(ci->rx_ports));
         ci->service_count   = 0;
         ci->msg_transfer_id = 0;
         ci->req_transfer_id = 0;
@@ -474,15 +476,16 @@ int8_t soa_can_remove(uint8_t node_id)
         return SOA_NOT_OK;
     }
 
-    for (size_t i = 0; i < ci->rx_port_count; ++i)
+    for (size_t i = 0; i < MAX_SUBSCRIPTIONS_PER_INST; ++i)
     {
-        const SoaCanRxPort* port = &ci->rx_ports[i];
+        SoaCanRxPort* port = &ci->rx_ports[i];
+        if (!port->used) continue;
         canardRxUnsubscribe(&ci->canard, port->kind, port->subscription.port_id);
+        port->used = false;
     }
     struct CanardTxQueueItem* item;
     while ((item = canardTxPeek(&ci->tx_queue)) != NULL)
         canardTxFree(&ci->tx_queue, &ci->canard, canardTxPop(&ci->tx_queue, item));
-    ci->rx_port_count = 0;
     ci->service_count = 0;
     ci->canard.node_id = CANARD_NODE_ID_UNSET;
     ci->msg_transfer_id = ci->req_transfer_id = ci->rsp_transfer_id = 0;
@@ -564,19 +567,65 @@ static int8_t register_subscription(Soa_CanInstance* ci, can_message_service_t s
     }
     else
     {
-        if (ci->rx_port_count >= MAX_SUBSCRIPTIONS_PER_INST) return SOA_NOT_OK;
+        /* libcanard links the subscription by address. Reuse holes without moving live ports. */
+        size_t slot = 0;
+        while (slot < MAX_SUBSCRIPTIONS_PER_INST && ci->rx_ports[slot].used) ++slot;
+        if (slot == MAX_SUBSCRIPTIONS_PER_INST) return SOA_NOT_OK;
         /* A diagnostic exchange may deliver separate responses under the same transfer-ID. */
         const uint64_t tid_timeout_us = service.type == SoaResponse &&
             ci->canard.node_id >= SOA_DIAGNOSTIC_NODE_ID_MIN ? 0 : SOA_CAN_TID_TIMEOUT_USEC_;
-        SoaCanRxPort* port = &ci->rx_ports[ci->rx_port_count];
+        SoaCanRxPort* port = &ci->rx_ports[slot];
         if (canardRxSubscribe(&ci->canard, kind, service.port_id, max_size, tid_timeout_us,
                               &port->subscription) < 0)
             return SOA_NOT_OK;
         port->kind = kind;
-        ++ci->rx_port_count;
+        port->used = true;
     }
     if (!duplicate) ci->services[ci->service_count++] = service;
     return SOA_OK;
+}
+
+static int8_t remove_subscription(Soa_CanInstance* ci, uint8_t source, Soa_MessageType type,
+                                  uint16_t port_id, soa_receive_callback callback)
+{
+    size_t index = ci->service_count;
+    unsigned users = 0;
+    for (size_t i = 0; i < ci->service_count; ++i)
+    {
+        const can_message_service_t* service = &ci->services[i];
+        if (service->port_id != port_id || service->type != type) continue;
+        ++users;
+        if (service->src_node == source && service->callback_with_info == callback) index = i;
+    }
+    if (index == ci->service_count) return SOA_NOT_OK;
+    if (users == 1)
+    {
+        const enum CanardTransferKind kind = (enum CanardTransferKind)type;
+        size_t i = 0;
+        for (; i < MAX_SUBSCRIPTIONS_PER_INST; ++i)
+        {
+            SoaCanRxPort* port = &ci->rx_ports[i];
+            if (!port->used || port->kind != kind || port->subscription.port_id != port_id) continue;
+            if (canardRxUnsubscribe(&ci->canard, kind, port_id) != 1) return SOA_NOT_OK;
+            port->used = false;
+            break;
+        }
+        if (i == MAX_SUBSCRIPTIONS_PER_INST) return SOA_NOT_OK;
+    }
+    --ci->service_count;
+    ci->services[index] = ci->services[ci->service_count];
+    return SOA_OK;
+}
+
+int8_t soa_can_unsubscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                           uint16_t port_id, soa_receive_callback callback)
+{
+    if (!soa_can_lock || !callback) return SOA_NOT_OK;
+    xSemaphoreTakeRecursive(soa_can_lock, portMAX_DELAY);
+    Soa_CanInstance* ci = find_instance_by_node_id(own_node);
+    const int8_t result = ci ? remove_subscription(ci, from_node, type, port_id, callback) : SOA_NOT_OK;
+    xSemaphoreGiveRecursive(soa_can_lock);
+    return result;
 }
 
 static int8_t subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,

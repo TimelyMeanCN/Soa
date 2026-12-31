@@ -78,6 +78,8 @@ typedef struct Soa_TransportDriver {
                         uint16_t port_id, uint16_t max_size, soa_receive_callback callback);
     soa_driver_service_send request_send;
     soa_driver_service_send response_send;
+    int8_t (*unsubscribe)(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                          uint16_t port_id, soa_receive_callback callback);
 } Soa_TransportDriver;
 
 #endif /* _SOA_TYPES_H_ */

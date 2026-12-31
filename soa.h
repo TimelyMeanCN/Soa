@@ -43,6 +43,12 @@ int8_t soa_publish(uint8_t source_node, uint16_t object_id,
 int8_t soa_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
                      uint16_t port_id, uint16_t max_size, soa_receive_callback callback);
 
+/** Remove the exact subscription including its callback. SOA_NODE_ANY matches only
+ * wildcard registrations. Call from the owner task, outside receive callbacks.
+ * Returns SOA_OK when at least one transport removed the registration. */
+int8_t soa_unsubscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                       uint16_t port_id, soa_receive_callback callback);
+
 /** Subscribe to a broadcast object, regardless of publisher. */
 int8_t soa_subscribe_broadcast(uint8_t own_node, uint16_t object_id, uint16_t max_size,
                                soa_receive_callback callback);

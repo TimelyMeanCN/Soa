@@ -8,6 +8,8 @@ extern "C" {
 #endif
 
 extern const Soa_TransportDriver soa_can_driver;
+int8_t soa_can_unsubscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                           uint16_t port_id, soa_receive_callback callback);
 
 /* Maximum number of local SOA nodes sharing the CAN bus. */
 #ifndef SOA_CAN_MAX_INSTANCES

@@ -8,6 +8,8 @@ extern "C" {
 #endif
 
 extern const Soa_TransportDriver soa_ipc_driver;
+int8_t soa_ipc_unsubscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                           uint16_t port_id, soa_receive_callback callback);
 
 #define SOA_IPC_MAX_INSTANCES   4U
 

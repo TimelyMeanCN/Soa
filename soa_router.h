@@ -26,6 +26,8 @@ int8_t soa_router_publish(uint8_t source_node, uint16_t object_id,
 /** Subscribe on a node-pair route, or across transports for SOA_NODE_ANY. */
 int8_t soa_router_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
                             uint16_t port_id, uint16_t max_size, soa_receive_callback callback);
+int8_t soa_router_unsubscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                              uint16_t port_id, soa_receive_callback callback);
 /**
  * @brief Send a request via the transport determined by (src, des) route.
  */

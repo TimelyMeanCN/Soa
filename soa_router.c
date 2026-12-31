@@ -206,6 +206,26 @@ int8_t soa_router_subscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType
     return result;
 }
 
+int8_t soa_router_unsubscribe(uint8_t own_node, uint8_t from_node, Soa_MessageType type,
+                              uint16_t port_id, soa_receive_callback callback)
+{
+    if (!callback) return SOA_NOT_OK;
+    const Soa_TransportDriver* ready[SOA_MAX_DRIVERS];
+    size_t count = 1;
+    if (from_node == SOA_NODE_ANY) count = snapshot_drivers(ready);
+    else ready[0] = find_route_driver(own_node, from_node);
+
+    int8_t result = SOA_NOT_OK;
+    for (size_t i = 0; i < count; ++i)
+    {
+        const Soa_TransportDriver* driver = ready[i];
+        if (driver && driver->unsubscribe &&
+            driver->unsubscribe(own_node, from_node, type, port_id, callback) == SOA_OK)
+            result = SOA_OK;
+    }
+    return result;
+}
+
 int8_t soa_router_request_send(uint8_t src_node, uint8_t des_node, uint16_t service_id,
                                uint8_t* data, size_t length)
 {
